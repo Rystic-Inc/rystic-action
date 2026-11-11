@@ -23,9 +23,9 @@ The job fails when the test command fails.
 ## What it does
 
 1. Checks the inputs and the credential's shape, and masks the credential in the log.
-2. Installs the `rystic` CLI at `rystic-version`.
+2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. Logs Docker in to `registry.rystic.ai` with the credential.
-4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait`.
+4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait --build`, which builds the file's `build:` images fresh every run.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
 7. Always: writes the logs, uploads them as an artifact, stops your app and tears the stack down, whether the tests passed, failed or were cancelled.
@@ -47,7 +47,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 | `license` | one of the two | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
 | `rystic-version` | no | `0.0.41` | The `rystic` CLI to install: a version such as `0.0.41`, or `latest`. |
 | `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
-| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. |
+| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. |
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
@@ -88,7 +88,7 @@ The logs may name your license's holder and expiry date, never the license or th
 
 **`wait-for: ... did not answer`, or `the app exited`.** The step prints the last 50 lines of your app's output. A common cause is an app listening on a different port than `wait-for` names.
 
-**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own.
+**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own. Runners that share one Docker daemon share its host ports too: with a Compose file that publishes fixed host ports, put your own lock around the job, so two runs never hold the ports at once.
 
 ## License
 

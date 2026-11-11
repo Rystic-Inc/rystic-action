@@ -242,7 +242,8 @@ cmd_up() {
     export RYSTIC_LICENSE
   fi
   if [ "$(state_get mode)" = compose ]; then
-    if ! docker compose -p "$project" -f "$file" up -d --wait --wait-timeout "$timeout"; then
+    # --build: a same-tag image left on a persistent runner would test old code.
+    if ! docker compose -p "$project" -f "$file" up -d --wait --build --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
       die "the Compose stack did not come up healthy within $timeout s; its logs are in the logs artifact"
     fi

@@ -23,7 +23,7 @@ inputs:
     required: false
     default: ''
   compose-file:
-    description: A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. Set this or stack-file.
+    description: A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. Set this or stack-file.
     required: false
     default: ''
   start:

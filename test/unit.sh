@@ -231,6 +231,11 @@ STATE_OF=login-state SUB='up' run_case up-license INPUT_LICENSE="$FAKE_LICENSE" 
   PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "up-license: passes" [ "$rc" = 0 ]
 assert "up-license: the stack gets RYSTIC_LICENSE and no RYSTIC_TOKEN" grep -qx "license=$FAKE_LICENSE token=unset token_file=unset" "$WORK/up-env"
+# A Compose stack builds its images every run, so a runner's old same-tag image is never what runs.
+rm -f "$WORK/args"
+STATE_OF=compose-only SUB='up' run_case up-compose INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "up-compose: passes" [ "$rc" = 0 ]
+assert "up-compose: builds" grep -qE '^compose .* up .*--build( |$)' "$WORK/args"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
 
 # --- the app's wait ---------------------------------------------------------------
