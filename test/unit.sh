@@ -170,7 +170,7 @@ assert "app-exits-early: shows the app's output" grep -qF 'starting' <<<"$out"
 # A start command that backgrounds the app and exits 0 leaves the wait to the URL.
 LATE=$(free_port)
 SUB='start' expect_ok app-backgrounds-itself \
-  INPUT_START="(sleep 2; exec python3 -m http.server $LATE --bind 127.0.0.1) >/dev/null 2>&1 &" \
+  INPUT_START="(sleep 2; exec python3 -m http.server $LATE --bind 127.0.0.1) </dev/null &" \
   INPUT_WAIT_FOR="http://127.0.0.1:$LATE/" INPUT_WAIT_TIMEOUT=20
 SUB='down' STATE_OF=app-backgrounds-itself run_case app-backgrounds-itself-down
 sleep 1

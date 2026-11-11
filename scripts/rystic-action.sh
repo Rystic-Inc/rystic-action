@@ -245,13 +245,12 @@ as_user() {
 cmd_start() {
   if [ -n "$(input START)" ]; then
     mkdir -p "$LOGS"
-    # Its own process group, so down stops whatever the command started.
+    # Its own session and process group, so down stops whatever it started;
+    # macOS has no setsid command, and perl's does the same.
     if command -v setsid >/dev/null; then
       setsid bash "$0" __app >"$LOGS/app.log" 2>&1 </dev/null &
     else
-      set -m
-      bash "$0" __app >"$LOGS/app.log" 2>&1 </dev/null &
-      set +m
+      perl -e 'use POSIX; POSIX::setsid(); exec @ARGV or die "exec: $!"' bash "$0" __app >"$LOGS/app.log" 2>&1 </dev/null &
     fi
     APP_PID=$!
     state_set app_pid "$APP_PID"
