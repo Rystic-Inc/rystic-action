@@ -60,9 +60,10 @@ jobs:
           TWO_STACKS: ${{ steps.two-stacks.outcome }}
 
   # Runs the action against the fixture app and the GitHub simulator, once
-  # passing and once with a test that fails. It needs the RYSTIC_LICENSE_JSON
-  # secret, so it skips with a notice without it, and on pull requests from
-  # forks, which get no secrets.
+  # passing and once with a test that fails, per stack and credential. A leg
+  # needs its credential's secret, RYSTIC_LICENSE_JSON or RYSTIC_TOKEN, so it
+  # skips with a notice without it, and on pull requests from forks, which get
+  # no secrets.
   licensed:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest

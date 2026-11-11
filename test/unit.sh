@@ -85,6 +85,13 @@ expect_ok token-with-newline "$STACK" INPUT_TOKEN="$FAKE_TOKEN"$'\n'
 expect_fail token-short 'the token input is not a Rystic API key' "$STACK" INPUT_TOKEN=rys_tooshort-secret
 never_echoes token-short rys_tooshort-secret
 expect_fail license-as-token 'pass it as license' "$STACK" INPUT_TOKEN="$FAKE_LICENSE"
+# A Compose file that never names RYSTIC_TOKEN gives its simulators no key.
+echo 'services: {github: {environment: {RYSTIC_LICENSE: "${RYSTIC_LICENSE}"}}}' >"$WORK/compose-license-only.yaml"
+expect_ok token-compose-no-token-var INPUT_COMPOSE_FILE=compose-license-only.yaml INPUT_TOKEN="$FAKE_TOKEN"
+assert "token-compose-no-token-var: warns" grep -q '^::warning.*RYSTIC_TOKEN' <<<"$out"
+echo 'services: {github: {environment: {RYSTIC_TOKEN: "${RYSTIC_TOKEN}"}}}' >"$WORK/compose-token-var.yaml"
+expect_ok token-compose-token-var INPUT_COMPOSE_FILE=compose-token-var.yaml INPUT_TOKEN="$FAKE_TOKEN"
+assert "token-compose-token-var: no warning" bash -c '! grep -q "^::warning" <<<"$1"' _ "$out"
 never_echoes license-as-token c2lnbmF0dXJlLXNlY3JldA
 expect_fail garbage-license 'is not a Rystic license' "$STACK" INPUT_LICENSE='hunter2-not-a-license'
 never_echoes garbage-license hunter2-not-a-license
@@ -171,17 +178,17 @@ assert "login-token: sends the token alone" [ "$(cat "$WORK/stdin")" = "$FAKE_TO
 
 # --- what the stack is given, with a rystic that records it -----------------------------
 printf '%s\n' '#!/usr/bin/env bash' \
-  'echo "license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >"$FAKE_DOCKER_OUT/up-env"' \
+  'echo "license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset} token_file=${RYSTIC_TOKEN_FILE:-unset}" >"$FAKE_DOCKER_OUT/up-env"' \
   'echo "{\"data\":{\"project\":\"p\",\"instances\":[]}}"' >"$WORK/fakebin/rystic"
 chmod +x "$WORK/fakebin/rystic"
-STATE_OF=login-token-state SUB='up' run_case up-token INPUT_TOKEN="$FAKE_TOKEN" RYSTIC_LICENSE=from-the-runner \
+STATE_OF=login-token-state SUB='up' run_case up-token INPUT_TOKEN="$FAKE_TOKEN" RYSTIC_LICENSE=from-the-runner RYSTIC_TOKEN_FILE=/x \
   PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "up-token: passes" [ "$rc" = 0 ]
-assert "up-token: the stack gets RYSTIC_TOKEN and no RYSTIC_LICENSE" grep -qx "license=unset token=$FAKE_TOKEN" "$WORK/up-env"
+assert "up-token: the stack gets RYSTIC_TOKEN and no RYSTIC_LICENSE" grep -qx "license=unset token=$FAKE_TOKEN token_file=unset" "$WORK/up-env"
 STATE_OF=login-state SUB='up' run_case up-license INPUT_LICENSE="$FAKE_LICENSE" RYSTIC_TOKEN=from-the-runner \
   PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "up-license: passes" [ "$rc" = 0 ]
-assert "up-license: the stack gets RYSTIC_LICENSE and no RYSTIC_TOKEN" grep -qx "license=$FAKE_LICENSE token=unset" "$WORK/up-env"
+assert "up-license: the stack gets RYSTIC_LICENSE and no RYSTIC_TOKEN" grep -qx "license=$FAKE_LICENSE token=unset token_file=unset" "$WORK/up-env"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
 
 # --- the app's wait ---------------------------------------------------------------

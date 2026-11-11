@@ -138,6 +138,9 @@ cmd_check_inputs() {
     die "set stack-file or compose-file: a rystic.yaml to start with rystic up, or a Compose file to start with docker compose"
   fi
   [ -f "$file" ] || die "$mode-file $file: no such file under $(pwd)"
+  if [ "$1" = token ] && [ "$mode" = compose ] && ! grep -q RYSTIC_TOKEN "$file"; then
+    echo "::warning title=rystic-action::compose-file $file never names RYSTIC_TOKEN, so its simulators get no API key unless an env_file gives it: add RYSTIC_TOKEN: \${RYSTIC_TOKEN} to each simulator's environment"
+  fi
 
   [ -n "${INPUT_RUN:-}" ] || die "the run input is empty: give the command that runs your tests"
   case ${INPUT_STRICT:=false} in
@@ -227,7 +230,7 @@ cmd_up() {
   local file project timeout
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   # Only one: a simulator built for an API key refuses to start beside a license.
-  unset RYSTIC_LICENSE RYSTIC_TOKEN
+  unset RYSTIC_LICENSE RYSTIC_TOKEN RYSTIC_TOKEN_FILE
   if [ "$(state_get credential)" = token ]; then
     RYSTIC_TOKEN=$(credential_secret)
     export RYSTIC_TOKEN
