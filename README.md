@@ -48,7 +48,7 @@ The simulators read the license, and the registry takes it as the password. It i
 | `rystic-version` | no | `0.0.40` | The `rystic` CLI to install: a version such as `0.0.40`, or `latest`. |
 | `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
 | `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_LICENSE` for the file's `${RYSTIC_LICENSE}`. |
-| `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero fails the step. |
+| `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |

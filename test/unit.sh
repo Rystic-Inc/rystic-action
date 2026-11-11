@@ -91,6 +91,13 @@ expect_ok wrapped-base64-license "$STACK" INPUT_LICENSE="$WRAPPED_B64"
 assert "wrapped-base64-license: each line masked" grep -qxF "::add-mask::$(head -n 1 <<<"$WRAPPED_B64")" <<<"$out"
 assert "wrapped-base64-license: signature masked" grep -qxF "::add-mask::c2lnbmF0dXJlLXNlY3JldA" <<<"$out"
 assert "wrapped-base64-license: payload masked" grep -qxF "::add-mask::eyJsaWNlbnNlZSI6InRlc3QifQ" <<<"$out"
+# A short mask would hide that text everywhere in the job's log.
+no_short_masks() { ! grep '^::add-mask::' <<<"$out" | awk 'length($0) < length("::add-mask::") + 8' | grep -q .; }
+expect_ok pretty-json-masks "$STACK" INPUT_LICENSE="$(jq . <<<"$FAKE_LICENSE")"
+assert "pretty-json-masks: no mask shorter than 8 characters" no_short_masks
+SHORT_TAIL=$(printf '%s' "$FAKE_LICENSE_B64" | fold -w $((${#FAKE_LICENSE_B64} - 1)))
+expect_ok short-tail-masks "$STACK" INPUT_LICENSE="$SHORT_TAIL"
+assert "short-tail-masks: no mask shorter than 8 characters" no_short_masks
 mkdir -p "$WORK/nojq"
 for tool in bash env cat sed tr base64 mkdir rm dirname basename; do ln -sf "$(command -v "$tool")" "$WORK/nojq/$tool"; done
 expect_fail jq-missing 'jq is not installed' "$STACK" INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/nojq"
@@ -115,6 +122,7 @@ expect_fail wait-for-not-url 'wait-for must be an http:// or https:// URL' "$L" 
 expect_fail wait-timeout-not-number 'wait-timeout must be a whole number of seconds' "$L" "$STACK" INPUT_WAIT_TIMEOUT=2m
 expect_fail rystic-version-not-version 'rystic-version must be a version' "$L" "$STACK" INPUT_RYSTIC_VERSION='v1; rm -rf /'
 expect_fail logs-name-slash 'logs-name' "$L" "$STACK" INPUT_LOGS_NAME=a/b
+expect_fail logs-name-backslash 'logs-name' "$L" "$STACK" INPUT_LOGS_NAME='a\b'
 expect_ok logs-name-space "$L" "$STACK" INPUT_LOGS_NAME='logs node 20'
 
 # --- the logs' name ----------------------------------------------------------------

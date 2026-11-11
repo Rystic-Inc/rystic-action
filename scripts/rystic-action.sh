@@ -90,11 +90,14 @@ cmd_check() {
   local tool
   for tool in jq curl; do command -v "$tool" >/dev/null || die "$tool is not installed on this runner, and the action needs it"; done
   compact=$(license_json "$lic") || die "the license input is not a Rystic license: pass the license file's JSON, or its base64."
-  # Masked whole, line by line, and by the fields a tool might print alone.
-  local line
+  # Masked whole, by the fields a tool might print alone, and by each line of
+  # wrapped base64. A mask under 8 characters would hide that text log-wide.
+  local line raw_lines=
+  [[ $lic =~ ^[[:space:]]*\{ ]] || raw_lines=$lic
   while IFS= read -r line; do
-    case $line in *[![:space:]]*) echo "::add-mask::$line" ;; esac
-  done < <(printf '%s\n' "$compact" "$lic"; jq -r '.payload, .signature' <<<"$compact")
+    line=$(printf '%s' "$line" | tr -d '[:space:]')
+    [ "${#line}" -lt 8 ] || echo "::add-mask::$line"
+  done < <(printf '%s\n' "$compact" "$raw_lines"; jq -r '.payload, .signature' <<<"$compact")
 
   workdir
   local stack=${INPUT_STACK_FILE:-} compose=${INPUT_COMPOSE_FILE:-} mode file
@@ -122,7 +125,7 @@ cmd_check() {
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
   [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.40, or latest; not $INPUT_RYSTIC_VERSION"
-  local refused='[":<>|*?\/]'
+  local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
     die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
   fi
