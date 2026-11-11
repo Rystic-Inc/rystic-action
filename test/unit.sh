@@ -200,7 +200,8 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'case $1 in' \
   '  context) echo unix:///fake.sock ;;' \
   '  login) echo "$*" >"$FAKE_DOCKER_OUT/login-args"; cat >"$FAKE_DOCKER_OUT/stdin"; cp "$DOCKER_CONFIG/config.json" "$FAKE_DOCKER_OUT/config.json" 2>/dev/null ;;' \
-  'esac' 'echo "$*" >"$FAKE_DOCKER_OUT/args"' 'exit 0' >"$WORK/fakebin/docker"
+  'esac' 'echo "$*" >>"$FAKE_DOCKER_OUT/args"' \
+  '[ -z "${FAKE_DOCKER_FAIL:-}" ] || [ "$1" != compose ] || [ "$6" = ps ] || exit 1' 'exit 0' >"$WORK/fakebin/docker"
 chmod +x "$WORK/fakebin/docker"
 echo '{"auths":{"ghcr.io":{"auth":"Z2hjcg=="}},"credsStore":"desktop","currentContext":"desktop-linux"}' >"$WORK/runner-docker/config.json"
 expect_ok login-state "$STACK" INPUT_LICENSE="$WRAPPED_B64"
@@ -236,6 +237,14 @@ rm -f "$WORK/args"
 STATE_OF=compose-only SUB='up' run_case up-compose INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "up-compose: passes" [ "$rc" = 0 ]
 assert "up-compose: builds" grep -qE '^compose .* up .*--build( |$)' "$WORK/args"
+STATE_OF=compose-only SUB='up' run_case up-compose-fails INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" \
+  FAKE_DOCKER_OUT="$WORK" FAKE_DOCKER_FAIL=1
+assert "up-compose-fails: fails" [ "$rc" != 0 ]
+assert "up-compose-fails: names a failed build or start, not only a health timeout" grep -q 'did not build, start' <<<"$out"
+# Teardown removes the images the run built under its own project's names.
+rm -f "$WORK/args"
+STATE_OF=compose-only SUB='down' run_case down-compose PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "down-compose: removes the run's built images" grep -qE '^compose .* down .*--rmi local( |$)' "$WORK/args"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
 
 # --- the app's wait ---------------------------------------------------------------

@@ -245,7 +245,7 @@ cmd_up() {
     # --build: a same-tag image left on a persistent runner would test old code.
     if ! docker compose -p "$project" -f "$file" up -d --wait --build --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
-      die "the Compose stack did not come up healthy within $timeout s; its logs are in the logs artifact"
+      die "the Compose stack did not build, start or turn healthy within $timeout s: a build's errors are in the output above, and the services' logs in the logs artifact"
     fi
     return
   fi
@@ -373,7 +373,8 @@ cmd_down() {
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   fi
   if [ "$mode" = compose ] && command -v docker >/dev/null; then
-    docker compose -p "$project" -f "$file" down -v --remove-orphans ||
+    # --rmi local: the images this run built, named for its own project.
+    docker compose -p "$project" -f "$file" down -v --remove-orphans --rmi local ||
       echo "::warning title=rystic-action::the Compose stack's teardown failed; its containers may still run on this runner"
   fi
   if [ "$mode" = stack ] && command -v rystic >/dev/null; then

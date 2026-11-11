@@ -25,7 +25,7 @@ The job fails when the test command fails.
 1. Checks the inputs and the credential's shape, and masks the credential in the log.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. Logs Docker in to `registry.rystic.ai` with the credential.
-4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait --build`, which builds the file's `build:` images fresh every run.
+4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait --build`, which rebuilds the file's `build:` images every run, so changes to your code are always built in. Teardown removes the images it built.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
 7. Always: writes the logs, uploads them as an artifact, stops your app and tears the stack down, whether the tests passed, failed or were cancelled.
@@ -88,7 +88,7 @@ The logs may name your license's holder and expiry date, never the license or th
 
 **`wait-for: ... did not answer`, or `the app exited`.** The step prints the last 50 lines of your app's output. A common cause is an app listening on a different port than `wait-for` names.
 
-**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own. Runners that share one Docker daemon share its host ports too: with a Compose file that publishes fixed host ports, put your own lock around the job, so two runs never hold the ports at once.
+**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own. Runners that share one Docker daemon share its host ports too: with a Compose file that publishes fixed host ports, put your own lock around the job, so two runs never hold the ports at once. The same goes for a `build:` service that names a fixed `image:` tag, which two runs would both build and tag; without `image:`, each run's build gets its own name.
 
 ## License
 
