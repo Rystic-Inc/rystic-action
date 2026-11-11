@@ -45,7 +45,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 |---|---|---|---|
 | `token` | one of the two | | Your Rystic API key (`rys_…`). Pass it from a secret. |
 | `license` | one of the two | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
-| `rystic-version` | no | `0.0.41` | The `rystic` CLI to install: a version such as `0.0.41`, or `latest`. |
+| `rystic-version` | no | `0.0.43` | The `rystic` CLI to install: a version such as `0.0.43`, or `latest`. |
 | `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
 | `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. |
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
