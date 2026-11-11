@@ -1,0 +1,9 @@
+# The licensed tests' stack: the GitHub simulator with open pull requests.
+version: 1
+project: rystic-action-fixture
+services:
+  github:
+    product: github-pulls-twin
+    version: 0.0.19
+    port: 20481
+    scenario: github-pulls_bot_pr_queue
