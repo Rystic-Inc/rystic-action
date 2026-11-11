@@ -1,0 +1,100 @@
+name: Rystic simulators
+description: Run your tests against Rystic simulators of the APIs your app calls, on the runner, with no calls to the real services.
+author: Rystic, Inc.
+branding:
+  icon: layers
+  color: purple
+
+inputs:
+  license:
+    description: Your Rystic license, the license file's JSON or its base64, from a repository secret.
+    required: true
+  rystic-version:
+    description: The rystic CLI version to install, such as 0.0.40, or latest.
+    required: false
+    default: 0.0.40
+  stack-file:
+    description: A rystic.yaml stack file to start with `rystic up`. Set this or compose-file.
+    required: false
+    default: ''
+  compose-file:
+    description: A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. Set this or stack-file.
+    required: false
+    default: ''
+  start:
+    description: A command that starts your app in the background once the simulators serve. Optional.
+    required: false
+    default: ''
+  wait-for:
+    description: A URL to wait for before the tests run, such as your app's health check. Optional.
+    required: false
+    default: ''
+  wait-timeout:
+    description: Seconds to wait for the stack to come up, and then for wait-for to answer.
+    required: false
+    default: '180'
+  run:
+    description: The command that runs your tests. Its exit status is the step's.
+    required: true
+  strict:
+    description: With a stack-file whose services set `intercept true`, refuse every host no simulator covers.
+    required: false
+    default: 'false'
+  working-directory:
+    description: The directory the files are relative to and the commands run in.
+    required: false
+    default: '.'
+  logs-name:
+    description: The name of the logs artifact. Defaults to rystic-logs-<job>; set it per leg in a matrix.
+    required: false
+    default: ''
+
+# check saves the inputs for the later steps, and only login and up get the
+# license. The logs, their upload and the teardown run once check passed,
+# whatever failed or was cancelled after it.
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" check'
+      env:
+        INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_RYSTIC_VERSION: ${{ inputs.rystic-version }}
+        INPUT_STACK_FILE: ${{ inputs.stack-file }}
+        INPUT_COMPOSE_FILE: ${{ inputs.compose-file }}
+        INPUT_START: ${{ inputs.start }}
+        INPUT_WAIT_FOR: ${{ inputs.wait-for }}
+        INPUT_WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
+        INPUT_RUN: ${{ inputs.run }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_LOGS_NAME: ${{ inputs.logs-name }}
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" login'
+      env:
+        INPUT_LICENSE: ${{ inputs.license }}
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
+      env:
+        INPUT_LICENSE: ${{ inputs.license }}
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" test'
+    - if: always() && steps.check.outcome == 'success'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" logs'
+    - if: always() && steps.check.outcome == 'success'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.logs-name || format('rystic-logs-{0}', github.job) }}
+        path: ${{ runner.temp }}/rystic-action/logs
+        if-no-files-found: ignore
+        retention-days: 7
+    - if: always() && steps.check.outcome == 'success'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" down'
+

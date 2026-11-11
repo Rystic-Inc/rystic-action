@@ -1,3 +1,93 @@
 # rystic-action
 
-A GitHub Action that runs your tests against Rystic simulators on every pull request.
+Run your tests against [Rystic](https://www.rystic.ai) simulators on every pull request. The action starts the simulators your app calls on the runner, starts your app, runs your test command, uploads every log, and tears it all down. Nothing reaches the real services.
+
+```yaml
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Rystic-Inc/rystic-action@v1
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE }}
+          stack-file: rystic.yaml
+          start: npm start
+          wait-for: http://localhost:3000/health
+          run: npm test
+```
+
+The job fails when the test command fails.
+
+## What it does
+
+1. Checks the inputs and the license's shape, and masks the license in the log.
+2. Installs the `rystic` CLI at `rystic-version`.
+3. Logs Docker in to `registry.rystic.ai` with the license.
+4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait`.
+5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
+6. Runs `run`. Its exit status is the step's.
+7. Always: writes the logs, uploads them as an artifact, stops your app and tears the stack down, whether the tests passed, failed or were cancelled.
+
+## The license
+
+Store your license file as a repository secret, as JSON or base64:
+
+```bash
+gh secret set RYSTIC_LICENSE < rystic-license.json
+```
+
+The `start` and `run` commands never get the license. The simulators read it, and the registry takes it as the password.
+
+## Inputs
+
+| Input | Required | Default | What it does |
+|---|---|---|---|
+| `license` | yes | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
+| `rystic-version` | no | `0.0.40` | The `rystic` CLI to install: a version such as `0.0.40`, or `latest`. |
+| `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
+| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_LICENSE` for the file's `${RYSTIC_LICENSE}`. |
+| `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. |
+| `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
+| `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
+| `run` | yes | | The command that runs your tests, in `bash`. |
+| `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. |
+| `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
+| `logs-name` | no | `rystic-logs-<job>` | The name of the logs artifact. Set it per leg in a matrix, since two artifacts in one run can't share a name. |
+
+`start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack.
+
+## Calls to the real hosts
+
+A stack file whose services set `intercept: true` routes your app's calls to the vendors' own hosts, such as `api.stripe.com`, to the simulators, with no change to your app's base URLs. The action then runs `start` and `run` through `rystic exec`, which sets the proxy and certificate variables. `strict: true`, or `gateway: {strict: true}` in the stack file, refuses every other host. This needs a `rystic-version` newer than `0.0.40`; with `0.0.40`, `rystic up` refuses the `intercept` key.
+
+## Troubleshooting
+
+**Where the logs are.** Every run uploads an artifact named `rystic-logs-<job>` (or `logs-name`), kept 7 days. Download it from the run's summary page. It holds:
+
+- `app.log`: your app's output.
+- `rystic/*.log`: each simulator's log, and `rystic/gateway/*.log` for the gateway's, with a stack file.
+- `rystic-ps.txt`: the simulators that were running, with a stack file.
+- `compose.log`: `docker compose ps` and every service's log, with a Compose file.
+
+The logs name your license's holder and expiry date, never the license. On a public repository, anyone who can see the run can download them.
+
+**Pull requests from forks.** GitHub gives a pull request from a fork no secrets, and Dependabot's pull requests none of your Actions secrets, so the action fails at its first step: `the license input is empty`. Skip the step for them:
+
+```yaml
+      - uses: Rystic-Inc/rystic-action@v1
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+```
+
+**`docker login to registry.rystic.ai refused the license`.** The license expired, was revoked, or was replaced. Store the current license file in the secret.
+
+**`rystic up exited ...`.** The message after it is the CLI's own, naming the stack file's problem. `rystic up -f rystic.yaml` reproduces it on your machine.
+
+**`wait-for: ... did not answer`, or `the app exited`.** The step prints the last 50 lines of your app's output. A common cause is an app listening on a different port than `wait-for` names.
+
+**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own.
+
+## License
+
+MIT

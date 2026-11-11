@@ -1,0 +1,128 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Needs no license: lints the action and its workflow, runs the script's
+  # tests, and runs the action with inputs it must refuse.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh test/*.sh
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - name: the README documents every input
+        run: test/readme-inputs.sh
+
+  unit:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: test/unit.sh
+
+  refuses-bad-inputs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: no-license
+        uses: ./
+        continue-on-error: true
+        with:
+          license: ''
+          stack-file: test/fixture/rystic.yaml
+          run: 'true'
+      - id: two-stacks
+        uses: ./
+        continue-on-error: true
+        with:
+          license: '{"payload":"x","signature":"y"}'
+          stack-file: test/fixture/rystic.yaml
+          compose-file: test/fixture/compose.yaml
+          run: 'true'
+      - name: both runs failed
+        run: |
+          [ "$NO_LICENSE" = failure ] || { echo "::error::a missing license did not fail the action ($NO_LICENSE)"; exit 1; }
+          [ "$TWO_STACKS" = failure ] || { echo "::error::stack-file and compose-file together did not fail the action ($TWO_STACKS)"; exit 1; }
+        env:
+          NO_LICENSE: ${{ steps.no-license.outcome }}
+          TWO_STACKS: ${{ steps.two-stacks.outcome }}
+
+  # Runs the action against the fixture app and the GitHub simulator, once
+  # passing and once with a test that fails. It needs the RYSTIC_LICENSE_JSON
+  # secret, so it skips with a notice without it, and on pull requests from
+  # forks, which get no secrets.
+  licensed:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [stack-file, compose-file]
+    env:
+      HAS_LICENSE: ${{ secrets.RYSTIC_LICENSE_JSON != '' }}
+    steps:
+      - id: gate
+        run: |
+          if [ "$HAS_LICENSE" = true ]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=licensed tests skipped::RYSTIC_LICENSE_JSON is not set on this repository."
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.gate.outputs.run == 'true'
+        uses: ./
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE_JSON }}
+          stack-file: ${{ matrix.stack == 'stack-file' && 'test/fixture/rystic.yaml' || '' }}
+          compose-file: ${{ matrix.stack == 'compose-file' && 'test/fixture/compose.yaml' || '' }}
+          start: python3 test/fixture/app.py
+          wait-for: http://127.0.0.1:8000/health
+          run: curl -fsS http://127.0.0.1:8000/open-pulls | jq -e '.open > 0'
+          logs-name: rystic-logs-${{ matrix.stack }}-passing
+      - name: the logs were written, and the app and the simulator are down
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          ls -R "$RUNNER_TEMP/rystic-action/logs"
+          test -s "$RUNNER_TEMP/rystic-action/logs/app.log"
+          if [ "$STACK" = stack-file ]; then ls "$RUNNER_TEMP"/rystic-action/logs/rystic/*.log; else test -s "$RUNNER_TEMP/rystic-action/logs/compose.log"; fi
+          for url in http://127.0.0.1:8000/health http://127.0.0.1:20481/_rystic/version; do
+            if curl -fsS -o /dev/null --max-time 3 "$url"; then echo "::error::$url still answers after the action's teardown"; exit 1; fi
+          done
+        env:
+          STACK: ${{ matrix.stack }}
+      - id: failing
+        if: steps.gate.outputs.run == 'true'
+        uses: ./
+        continue-on-error: true
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE_JSON }}
+          stack-file: ${{ matrix.stack == 'stack-file' && 'test/fixture/rystic.yaml' || '' }}
+          compose-file: ${{ matrix.stack == 'compose-file' && 'test/fixture/compose.yaml' || '' }}
+          start: python3 test/fixture/app.py
+          wait-for: http://127.0.0.1:8000/health
+          run: curl -fsS http://127.0.0.1:8000/open-pulls | jq -e '.open == 0'
+          logs-name: rystic-logs-${{ matrix.stack }}-failing
+      - name: a failing test failed the action, and the stack is down
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::a failing test left the action's outcome at $OUTCOME"; exit 1; }
+          if curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:20481/_rystic/version; then
+            echo "::error::the simulator still serves after the action's teardown"
+            exit 1
+          fi
+        env:
+          OUTCOME: ${{ steps.failing.outcome }}
