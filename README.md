@@ -1,6 +1,6 @@
 # rystic-action
 
-Run your tests against [Rystic](https://www.rystic.ai) simulators on every pull request. The action starts the simulators your app calls on the runner, starts your app, runs your test command, uploads every log, and tears it all down. Nothing reaches the real services.
+Run your tests against [Rystic](https://www.rystic.ai) simulators on every pull request. The action starts simulators of the APIs your app calls on the runner, starts your app, runs your test command, uploads every log, and tears it all down. Point your app at the simulators, by base URL or through [interception](#calls-to-the-real-hosts), and its calls to those APIs never reach the real services.
 
 ```yaml
 on: pull_request
@@ -48,23 +48,23 @@ The simulators read the license, and the registry takes it as the password. It i
 | `rystic-version` | no | `0.0.40` | The `rystic` CLI to install: a version such as `0.0.40`, or `latest`. |
 | `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
 | `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_LICENSE` for the file's `${RYSTIC_LICENSE}`. |
-| `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. |
+| `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
-| `run` | yes | | The command that runs your tests, in `bash`. |
+| `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
-| `logs-name` | no | `rystic-logs-<job>` | The name of the logs artifact. Set it per leg in a matrix, since two artifacts in one run can't share a name. |
+| `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact. The default is new each time, so a matrix's legs never collide; a name you set must be unique in the run. |
 
 `start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack.
 
 ## Calls to the real hosts
 
-A stack file whose services set `intercept: true` routes your app's calls to the vendors' own hosts, such as `api.stripe.com`, to the simulators, with no change to your app's base URLs. The action then runs `start` and `run` through `rystic exec`, which sets the proxy and certificate variables. `strict: true`, or `gateway: {strict: true}` in the stack file, refuses every other host. This needs a `rystic-version` newer than `0.0.40`; with `0.0.40`, `rystic up` refuses the `intercept` key.
+A stack file whose services set `intercept: true` routes your app's calls to the vendors' own hosts, such as `api.stripe.com`, to the simulators, with no change to your app's base URLs. The action then runs `start` and `run` through `rystic exec`, which sets the proxy and certificate variables. `strict: true`, or `gateway: {strict: true}` in the stack file, refuses every other host. Without it, calls to hosts no simulator covers go out as usual, and so does every call with a `compose-file`, whose own `rystic-gateway` service only routes apps inside Compose. This needs a `rystic-version` newer than `0.0.40`; with `0.0.40`, `rystic up` refuses the `intercept` key.
 
 ## Troubleshooting
 
-**Where the logs are.** Every run uploads an artifact named `rystic-logs-<job>` (or `logs-name`), kept 7 days. Download it from the run's summary page. It holds:
+**Where the logs are.** Every run uploads an artifact named `rystic-logs-<job>-<random>` (or `logs-name`), kept 7 days. A failed upload shows as an error and doesn't fail the job. Download it from the run's summary page. It holds:
 
 - `app.log`: your app's output.
 - `rystic/*.log`: each simulator's log, and `rystic/gateway/*.log` for the gateway's, with a stack file.
@@ -77,7 +77,7 @@ The logs name your license's holder and expiry date, never the license. On a pub
 
 ```yaml
       - uses: Rystic-Inc/rystic-action@v1
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
 ```
 
 **`docker login to registry.rystic.ai refused the license`.** The license expired, was revoked, or was replaced. Store the current license file in the secret.

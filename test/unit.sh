@@ -86,6 +86,14 @@ expect_ok pretty-json-license "$STACK" INPUT_LICENSE="$(jq . <<<"$FAKE_LICENSE")
 assert "pretty-json-license: compact form masked" grep -qF "::add-mask::$FAKE_LICENSE" <<<"$out"
 expect_ok base64-license "$STACK" INPUT_LICENSE="$FAKE_LICENSE_B64"
 assert "base64-license: decoded form masked" grep -qF "::add-mask::$FAKE_LICENSE" <<<"$out"
+WRAPPED_B64=$(printf '%s' "$FAKE_LICENSE_B64" | fold -w 40)
+expect_ok wrapped-base64-license "$STACK" INPUT_LICENSE="$WRAPPED_B64"
+assert "wrapped-base64-license: each line masked" grep -qxF "::add-mask::$(head -n 1 <<<"$WRAPPED_B64")" <<<"$out"
+assert "wrapped-base64-license: signature masked" grep -qxF "::add-mask::c2lnbmF0dXJlLXNlY3JldA" <<<"$out"
+assert "wrapped-base64-license: payload masked" grep -qxF "::add-mask::eyJsaWNlbnNlZSI6InRlc3QifQ" <<<"$out"
+mkdir -p "$WORK/nojq"
+for tool in bash env cat sed tr base64 mkdir rm dirname basename; do ln -sf "$(command -v "$tool")" "$WORK/nojq/$tool"; done
+expect_fail jq-missing 'jq is not installed' "$STACK" INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/nojq"
 
 # --- the stack -----------------------------------------------------------------
 L=INPUT_LICENSE=$FAKE_LICENSE
@@ -107,6 +115,34 @@ expect_fail wait-for-not-url 'wait-for must be an http:// or https:// URL' "$L" 
 expect_fail wait-timeout-not-number 'wait-timeout must be a whole number of seconds' "$L" "$STACK" INPUT_WAIT_TIMEOUT=2m
 expect_fail rystic-version-not-version 'rystic-version must be a version' "$L" "$STACK" INPUT_RYSTIC_VERSION='v1; rm -rf /'
 expect_fail logs-name-slash 'logs-name' "$L" "$STACK" INPUT_LOGS_NAME=a/b
+expect_ok logs-name-space "$L" "$STACK" INPUT_LOGS_NAME='logs node 20'
+
+# --- the logs' name ----------------------------------------------------------------
+SUB='logs' STATE_OF=stack-only run_case logs-name-default GITHUB_OUTPUT="$WORK/out-a" GITHUB_JOB=test
+SUB='logs' STATE_OF=stack-only run_case logs-name-default-2 GITHUB_OUTPUT="$WORK/out-b" GITHUB_JOB=test
+assert "logs-name-default: names the job" grep -q '^name=rystic-logs-test-' "$WORK/out-a"
+assert "logs-name-default: two uses in one run get two names" [ "$(cat "$WORK/out-a")" != "$(cat "$WORK/out-b")" ]
+expect_ok logs-name-given "$L" "$STACK" INPUT_LOGS_NAME=mine
+SUB='logs' STATE_OF=logs-name-given run_case logs-name-given-out GITHUB_OUTPUT="$WORK/out-c"
+assert "logs-name-given: is the name" grep -qx 'name=mine' "$WORK/out-c"
+
+# --- the registry login, with a docker that records what it is given -------------------
+mkdir -p "$WORK/fakebin" "$WORK/runner-docker"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'case $1 in' \
+  '  context) echo unix:///fake.sock ;;' \
+  '  login) cat >"$FAKE_DOCKER_OUT/stdin"; cp "$DOCKER_CONFIG/config.json" "$FAKE_DOCKER_OUT/config.json" 2>/dev/null ;;' \
+  'esac' 'exit 0' >"$WORK/fakebin/docker"
+chmod +x "$WORK/fakebin/docker"
+echo '{"auths":{"ghcr.io":{"auth":"Z2hjcg=="}},"credsStore":"desktop","currentContext":"desktop-linux"}' >"$WORK/runner-docker/config.json"
+expect_ok login-state "$STACK" INPUT_LICENSE="$WRAPPED_B64"
+STATE_OF=login-state SUB='login' run_case login INPUT_LICENSE="$WRAPPED_B64" PATH="$WORK/fakebin:$PATH" \
+  DOCKER_CONFIG="$WORK/runner-docker" FAKE_DOCKER_OUT="$WORK"
+assert "login: passes" [ "$rc" = 0 ]
+assert "login: sends the license as one line" [ "$(wc -l <"$WORK/stdin" | tr -d ' ')" -le 1 ]
+assert "login: sends the license's JSON" grep -qxF "$FAKE_LICENSE" "$WORK/stdin"
+assert "login: keeps the runner's registry logins" jq -e '.auths["ghcr.io"]' "$WORK/config.json"
+assert "login: drops the runner's context and credential store" jq -e '(.currentContext == null) and (.credsStore == null)' "$WORK/config.json"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
 
 # --- the app's wait ---------------------------------------------------------------
@@ -123,11 +159,24 @@ SUB='wait' expect_ok wait-for-unset
 SUB='start' expect_fail app-exits-early 'the app exited with status 7 before' INPUT_START='echo starting; exit 7' \
   INPUT_WAIT_FOR="http://127.0.0.1:$CLOSED/" INPUT_WAIT_TIMEOUT=30
 assert "app-exits-early: shows the app's output" grep -qF 'starting' <<<"$out"
+# A start command that backgrounds the app and exits 0 leaves the wait to the URL.
+LATE=$(free_port)
+SUB='start' expect_ok app-backgrounds-itself \
+  INPUT_START="(sleep 2; exec python3 -m http.server $LATE --bind 127.0.0.1) >/dev/null 2>&1 &" \
+  INPUT_WAIT_FOR="http://127.0.0.1:$LATE/" INPUT_WAIT_TIMEOUT=20
+SUB='down' STATE_OF=app-backgrounds-itself run_case app-backgrounds-itself-down
+sleep 1
+assert "app-backgrounds-itself: down stops it" bash -c "! curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:$LATE/"
 
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"
 SUB='test' run_case run-fails INPUT_RUN='echo failing; exit 3'
 assert "run-fails: exit status is the test's" [ "$rc" = 3 ]
+SUB='test' run_case run-fails-early INPUT_RUN=$'false\necho never-printed'
+assert "run-fails-early: a failing line fails the test" [ "$rc" != 0 ]
+assert "run-fails-early: and stops it" bash -c '! grep -q never-printed <<<"$1"' _ "$out"
+SUB='test' run_case run-pipefail INPUT_RUN='false | true'
+assert "run-pipefail: a failure inside a pipe fails the test" [ "$rc" != 0 ]
 SUB='test' run_case run-hides-license INPUT_RUN='[ -z "${RYSTIC_LICENSE:-}" ]' RYSTIC_LICENSE=x
 assert "run-hides-license: the test command gets no RYSTIC_LICENSE" [ "$rc" = 0 ]
 SUB='test' run_case run-hides-login INPUT_RUN='echo "config=${DOCKER_CONFIG:-unset}"'

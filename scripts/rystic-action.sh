@@ -27,7 +27,7 @@ export DOCKER_CONFIG=$STATE/docker-config
 export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME'
 
 die() {
   echo "::error title=rystic-action::$*"
@@ -87,9 +87,14 @@ cmd_check() {
     *) die "the license input is empty. Pass your license from a repository secret, as in license: \${{ secrets.RYSTIC_LICENSE }}. Pull requests from forks get no secrets, so skip this step for them (the README shows how)." ;;
   esac
   [[ $lic != rys_* ]] || die "the license input holds an API key (rys_...). This action takes a license file: its JSON, or its base64."
+  local tool
+  for tool in jq curl; do command -v "$tool" >/dev/null || die "$tool is not installed on this runner, and the action needs it"; done
   compact=$(license_json "$lic") || die "the license input is not a Rystic license: pass the license file's JSON, or its base64."
-  echo "::add-mask::$compact"
-  [[ $lic == *$'\n'* ]] || echo "::add-mask::$lic"
+  # Masked whole, line by line, and by the fields a tool might print alone.
+  local line
+  while IFS= read -r line; do
+    case $line in *[![:space:]]*) echo "::add-mask::$line" ;; esac
+  done < <(printf '%s\n' "$compact" "$lic"; jq -r '.payload, .signature' <<<"$compact")
 
   workdir
   local stack=${INPUT_STACK_FILE:-} compose=${INPUT_COMPOSE_FILE:-} mode file
@@ -117,7 +122,10 @@ cmd_check() {
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
   [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.40, or latest; not $INPUT_RYSTIC_VERSION"
-  [[ ${INPUT_LOGS_NAME:-x} =~ ^[A-Za-z0-9._-]+$ ]] || die "logs-name may hold letters, digits, dots, dashes and underscores, not $INPUT_LOGS_NAME"
+  local refused='[":<>|*?\/]'
+  if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
+    die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
+  fi
 
   rm -rf "$STATE"
   mkdir -p "$STATE" "$LOGS"
@@ -159,16 +167,24 @@ cmd_login() {
     note "docker is not installed: skipping the registry login (a stack-file's native simulators do not need it)"
     return
   fi
-  # A private config dir keeps the login off the runner's shared one; Docker
-  # looks for its CLI plugins (compose, buildx) in it too.
-  local plugins=${RUNNER_DOCKER_CONFIG:-$HOME/.docker}/cli-plugins err
+  # A private config keeps the license off the runner's own. It starts from the
+  # runner's registry logins, so a Compose file's other images still pull, but
+  # not its credential store, which would keep the license past the run.
+  local runner_config=${RUNNER_DOCKER_CONFIG:-$HOME/.docker} err license
   mkdir -p "$DOCKER_CONFIG"
-  if [ -d "$plugins" ] && [ ! -e "$DOCKER_CONFIG/cli-plugins" ]; then ln -s "$plugins" "$DOCKER_CONFIG/cli-plugins"; fi
+  if [ -d "$runner_config/cli-plugins" ] && [ ! -e "$DOCKER_CONFIG/cli-plugins" ]; then
+    ln -s "$runner_config/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+  fi
+  if [ -f "$runner_config/config.json" ]; then
+    jq --arg r "$REGISTRY" 'del(.currentContext, .credsStore, .auths[$r]?, .credHelpers[$r]?)' \
+      "$runner_config/config.json" >"$DOCKER_CONFIG/config.json" 2>/dev/null || rm -f "$DOCKER_CONFIG/config.json"
+  fi
   if [ -z "${DOCKER_HOST:-}" ]; then
     state_set docker_host "$(runner_docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   fi
-  if ! err=$(printf '%s' "$INPUT_LICENSE" | docker login "$REGISTRY" -u license --password-stdin 2>&1); then
-    die "docker login to $REGISTRY refused the license (expired, revoked, or not a current license?): ${err//"$INPUT_LICENSE"/<license>}"
+  license=$(license_json "$INPUT_LICENSE")
+  if ! err=$(printf '%s' "$license" | docker login "$REGISTRY" -u license --password-stdin 2>&1); then
+    die "docker login to $REGISTRY refused the license (expired, revoked, or not a current license?): ${err//"$license"/<license>}"
   fi
   note "docker logged in to $REGISTRY"
 }
@@ -176,7 +192,8 @@ cmd_login() {
 cmd_up() {
   local file project timeout
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
-  export RYSTIC_LICENSE=$INPUT_LICENSE
+  RYSTIC_LICENSE=$(license_json "$INPUT_LICENSE")
+  export RYSTIC_LICENSE
   if [ "$(state_get mode)" = compose ]; then
     if ! docker compose -p "$project" -f "$file" up -d --wait --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
@@ -196,7 +213,7 @@ cmd_up() {
     jq -r '.data.gateway | "rystic-action: the start and run commands go through the gateway (strict: \(.strict))"' "$STATE/up.json"
     # A gateway holds one policy, so strict starts it again with --strict.
     if [ "$(input STRICT)" = true ] && [ "$(jq -r .data.gateway.strict "$STATE/up.json")" != true ]; then
-      rystic gateway --stop --project "$(state_get project)" >/dev/null
+      rystic gateway --stop --project "$(state_get project)" >/dev/null || die "the gateway did not stop, to start again with --strict"
       rystic env --project "$(state_get project)" --strict >/dev/null || die "the gateway did not start again with --strict"
       note "the gateway started again with --strict"
     fi
@@ -216,9 +233,10 @@ as_user() {
     export COMPOSE_PROJECT_NAME COMPOSE_FILE
     COMPOSE_PROJECT_NAME=$(state_get project) COMPOSE_FILE=$(state_get file)
   fi
-  # exec keeps the policy up, or strict, gave the gateway.
-  [ "$(state_get gateway)" != 1 ] || exec rystic exec --project "$(state_get project)" -- bash -c "$1"
-  exec bash -c "$1"
+  # The shell GitHub runs a step's run with; exec keeps the gateway's policy.
+  local sh=(bash --noprofile --norc -eo pipefail -c "$1")
+  [ "$(state_get gateway)" != 1 ] || exec rystic exec --project "$(state_get project)" -- "${sh[@]}"
+  exec "${sh[@]}"
 }
 
 cmd_start() {
@@ -255,14 +273,18 @@ cmd_wait() {
       note "$url answered"
       return 0
     fi
+    # A start command that exits 0 may have put the app in the background.
     if [ -n "${APP_PID:-}" ] && ! kill -0 "$APP_PID" 2>/dev/null; then
       status=0
       wait "$APP_PID" || status=$?
-      app_output
-      die "the app exited with status $status before $url answered"
+      if [ "$status" != 0 ]; then
+        app_output
+        die "the app exited with status $status before $url answered"
+      fi
+      APP_PID=
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-      [ -z "${APP_PID:-}" ] || app_output
+      [ ! -f "$LOGS/app.log" ] || app_output
       die "wait-for: $url did not answer within $timeout s (last error: $err)"
     fi
     sleep 1
@@ -289,6 +311,11 @@ cmd_logs() {
     done) || true
   fi
   note "logs: $(cd "$LOGS" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"
+  # Two uses in one run, a matrix's legs among them, need two artifact names.
+  local name
+  name=$(input LOGS_NAME)
+  [ -n "$name" ] || name=rystic-logs-${GITHUB_JOB:-job}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  [ -z "${GITHUB_OUTPUT:-}" ] || echo "name=$name" >>"$GITHUB_OUTPUT"
 }
 
 cmd_down() {
