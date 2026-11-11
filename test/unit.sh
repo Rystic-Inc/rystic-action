@@ -96,6 +96,10 @@ probe ok "never_echoes: passes a secret only in a mask" \
   bash -c "$(declare -f pass fail never_echoes); out='::add-mask::hidden-value'; never_echoes p hidden-value"
 probe ok "no_short_masks: passes long masks" \
   bash -c "$(declare -f no_short_masks); out=\$(for i in \$(seq 100000); do echo '::add-mask::long-enough'; done); no_short_masks && echo ok"
+probe exit1 "no_short_masks: catches a 7-character mask" \
+  bash -c "$(declare -f no_short_masks); out='::add-mask::1234567'; no_short_masks; echo exit\$?"
+probe exit0 "no_short_masks: passes an 8-character mask" \
+  bash -c "$(declare -f no_short_masks); out='::add-mask::12345678'; no_short_masks; echo exit\$?"
 probe exit1 "no_short_masks: catches many short masks" \
   bash -c "$(declare -f no_short_masks); out=\$(for i in \$(seq 100000); do echo '::add-mask::abc'; done); no_short_masks; echo exit\$?"
 
