@@ -240,7 +240,7 @@ assert "up-compose: builds" grep -qE '^compose .* up .*--build( |$)' "$WORK/args
 STATE_OF=compose-only SUB='up' run_case up-compose-fails INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" \
   FAKE_DOCKER_OUT="$WORK" FAKE_DOCKER_FAIL=1
 assert "up-compose-fails: fails" [ "$rc" != 0 ]
-assert "up-compose-fails: names a failed build or start, not only a health timeout" grep -q 'did not build, start' <<<"$out"
+assert "up-compose-fails: names a failed build or start, not only a health timeout" grep -q 'did not build or start, or did not turn healthy within' <<<"$out"
 # Teardown removes the images the run built under its own project's names.
 rm -f "$WORK/args"
 STATE_OF=compose-only SUB='down' run_case down-compose PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"

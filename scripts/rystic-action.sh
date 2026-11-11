@@ -245,7 +245,7 @@ cmd_up() {
     # --build: a same-tag image left on a persistent runner would test old code.
     if ! docker compose -p "$project" -f "$file" up -d --wait --build --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
-      die "the Compose stack did not build, start or turn healthy within $timeout s: a build's errors are in the output above, and the services' logs in the logs artifact"
+      die "the Compose stack did not build or start, or did not turn healthy within $timeout s: a build's errors are in the output above, and the services' logs in the logs artifact"
     fi
     return
   fi
