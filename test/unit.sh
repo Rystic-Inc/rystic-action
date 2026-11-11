@@ -98,6 +98,10 @@ done
 echo 'services: {github: {environment: {RYSTIC_TOKEN: "${RYSTIC_TOKEN}"}}}' >"$WORK/compose-token-var.yaml"
 expect_ok token-compose-token-var INPUT_COMPOSE_FILE=compose-token-var.yaml INPUT_TOKEN="$FAKE_TOKEN"
 assert "token-compose-token-var: no warning" bash -c '! grep -q "^::warning" <<<"$1"' _ "$out"
+# A long file, where an early match must not read as a miss.
+for i in $(seq 100000); do echo "x-filler-$i: line $i"; done >>"$WORK/compose-token-var.yaml"
+expect_ok token-compose-long INPUT_COMPOSE_FILE=compose-token-var.yaml INPUT_TOKEN="$FAKE_TOKEN"
+assert "token-compose-long: no warning" bash -c '! grep -q "^::warning" <<<"$1"' _ "$out"
 never_echoes license-as-token c2lnbmF0dXJlLXNlY3JldA
 expect_fail garbage-license 'is not a Rystic license' "$STACK" INPUT_LICENSE='hunter2-not-a-license'
 never_echoes garbage-license hunter2-not-a-license
