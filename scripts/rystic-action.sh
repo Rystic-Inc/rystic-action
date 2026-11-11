@@ -138,7 +138,9 @@ cmd_check_inputs() {
     die "set stack-file or compose-file: a rystic.yaml to start with rystic up, or a Compose file to start with docker compose"
   fi
   [ -f "$file" ] || die "$mode-file $file: no such file under $(pwd)"
-  if [ "$1" = token ] && [ "$mode" = compose ] && ! grep -q RYSTIC_TOKEN "$file"; then
+  # The variable itself, not RYSTIC_TOKEN_FILE or a comment.
+  if [ "$1" = token ] && [ "$mode" = compose ] &&
+    ! grep -v '^[[:space:]]*#' "$file" | grep -qE '(^|[^A-Za-z0-9_])RYSTIC_TOKEN([^A-Za-z0-9_]|$)'; then
     echo "::warning title=rystic-action::compose-file $file never names RYSTIC_TOKEN, so its simulators get no API key unless an env_file gives it: add RYSTIC_TOKEN: \${RYSTIC_TOKEN} to each simulator's environment"
   fi
 

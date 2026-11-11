@@ -89,6 +89,12 @@ expect_fail license-as-token 'pass it as license' "$STACK" INPUT_TOKEN="$FAKE_LI
 echo 'services: {github: {environment: {RYSTIC_LICENSE: "${RYSTIC_LICENSE}"}}}' >"$WORK/compose-license-only.yaml"
 expect_ok token-compose-no-token-var INPUT_COMPOSE_FILE=compose-license-only.yaml INPUT_TOKEN="$FAKE_TOKEN"
 assert "token-compose-no-token-var: warns" grep -q '^::warning.*RYSTIC_TOKEN' <<<"$out"
+for case in 'token-file:services: {github: {environment: {RYSTIC_TOKEN_FILE: "${RYSTIC_TOKEN_FILE}"}}}' \
+  $'comment-only:# set RYSTIC_TOKEN later\nservices: {github: {}}'; do
+  echo "${case#*:}" >"$WORK/compose-${case%%:*}.yaml"
+  expect_ok "token-compose-${case%%:*}" INPUT_COMPOSE_FILE="compose-${case%%:*}.yaml" INPUT_TOKEN="$FAKE_TOKEN"
+  assert "token-compose-${case%%:*}: warns" grep -q '^::warning.*RYSTIC_TOKEN' <<<"$out"
+done
 echo 'services: {github: {environment: {RYSTIC_TOKEN: "${RYSTIC_TOKEN}"}}}' >"$WORK/compose-token-var.yaml"
 expect_ok token-compose-token-var INPUT_COMPOSE_FILE=compose-token-var.yaml INPUT_TOKEN="$FAKE_TOKEN"
 assert "token-compose-token-var: no warning" bash -c '! grep -q "^::warning" <<<"$1"' _ "$out"
