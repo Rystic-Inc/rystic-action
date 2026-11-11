@@ -67,20 +67,37 @@ assert() {
 # never_echoes NAME SECRET: the last case's output carries SECRET nowhere but a mask command.
 never_echoes() {
   # One awk: an early exit in a pipe would read as "not printed" under pipefail.
-  if awk -v s="$2" '!/^::add-mask::/ && index($0, s) { f = 1 } END { exit !f }' <<<"$out"; then
+  # ENVIRON, not -v, which would read backslashes in SECRET as escapes.
+  if s=$2 awk '!/^::add-mask::/ && index($0, ENVIRON["s"]) { f = 1 } END { exit !f }' <<<"$out"; then
     fail "$1: printed the license"
   else
     pass "$1: license not printed"
   fi
 }
 
-# The two helpers above catch what they look for in a long output too.
-out=$(printf 'x\nsecret-early\n'; seq 100000)
-never_echoes helper-check secret-early >/dev/null
-assert "never_echoes: catches a leak in a long output" [ "$failures" = 1 ]
-failures=0
-out=$(for i in $(seq 100000); do echo '::add-mask::abc'; done)
-if no_short_masks; then fail "no_short_masks: missed many short masks"; else pass "no_short_masks: catches many short masks"; fi
+# no_short_masks: the last case's output masks nothing shorter than 8
+# characters, since a short mask would hide that text everywhere in the log.
+no_short_masks() { awk '/^::add-mask::/ && length($0) < length("::add-mask::") + 8 { f = 1 } END { exit f }' <<<"$out"; }
+
+# The helpers above catch what they look for, in a long output too. Each probe
+# runs in a subshell, so its own pass or fail never reaches the count.
+rc=0
+probe() {
+  local want=$1 name=$2 got
+  shift 2
+  got=$("$@")
+  if [[ $got == "$want"* ]]; then pass "$name"; else fail "$name: got $got"; fi
+}
+probe FAIL "never_echoes: catches a leak in a long output" \
+  bash -c "$(declare -f pass fail never_echoes); out=\$(printf 'x\nsecret-early\n'; seq 100000); never_echoes p secret-early"
+probe FAIL "never_echoes: catches a secret with backslashes" \
+  bash -c "$(declare -f pass fail never_echoes); out='pre\\x\\npost'; never_echoes p '\\x\\n'"
+probe ok "never_echoes: passes a secret only in a mask" \
+  bash -c "$(declare -f pass fail never_echoes); out='::add-mask::hidden-value'; never_echoes p hidden-value"
+probe ok "no_short_masks: passes long masks" \
+  bash -c "$(declare -f no_short_masks); out=\$(for i in \$(seq 100000); do echo '::add-mask::long-enough'; done); no_short_masks && echo ok"
+probe exit1 "no_short_masks: catches many short masks" \
+  bash -c "$(declare -f no_short_masks); out=\$(for i in \$(seq 100000); do echo '::add-mask::abc'; done); no_short_masks; echo exit\$?"
 
 STACK=INPUT_STACK_FILE=rystic.yaml
 COMPOSE=INPUT_COMPOSE_FILE=compose.yaml
@@ -132,8 +149,6 @@ expect_ok wrapped-base64-license "$STACK" INPUT_LICENSE="$WRAPPED_B64"
 assert "wrapped-base64-license: each line masked" grep -qxF "::add-mask::$(head -n 1 <<<"$WRAPPED_B64")" <<<"$out"
 assert "wrapped-base64-license: signature masked" grep -qxF "::add-mask::c2lnbmF0dXJlLXNlY3JldA" <<<"$out"
 assert "wrapped-base64-license: payload masked" grep -qxF "::add-mask::eyJsaWNlbnNlZSI6InRlc3QifQ" <<<"$out"
-# A short mask would hide that text everywhere in the job's log.
-no_short_masks() { awk '/^::add-mask::/ && length($0) < length("::add-mask::") + 8 { f = 1 } END { exit f }' <<<"$out"; }
 expect_ok pretty-json-masks "$STACK" INPUT_LICENSE="$(jq . <<<"$FAKE_LICENSE")"
 assert "pretty-json-masks: no mask shorter than 8 characters" no_short_masks
 SHORT_TAIL=$(printf '%s' "$FAKE_LICENSE_B64" | fold -w $((${#FAKE_LICENSE_B64} - 1)))
