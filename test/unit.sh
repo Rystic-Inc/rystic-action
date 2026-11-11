@@ -168,9 +168,11 @@ SUB='start' expect_fail app-exits-early 'the app exited with status 7 before' IN
   INPUT_WAIT_FOR="http://127.0.0.1:$CLOSED/" INPUT_WAIT_TIMEOUT=30
 assert "app-exits-early: shows the app's output" grep -qF 'starting' <<<"$out"
 # A start command that backgrounds the app and exits 0 leaves the wait to the URL.
+# (socketserver, not http.server, whose reverse lookup stalls on some macOS hosts.)
+SERVE='import sys, socketserver, http.server as h; socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), h.SimpleHTTPRequestHandler).serve_forever()'
 LATE=$(free_port)
 SUB='start' expect_ok app-backgrounds-itself \
-  INPUT_START="(sleep 2; exec python3 -m http.server $LATE --bind 127.0.0.1) </dev/null &" \
+  INPUT_START="(sleep 2; exec python3 -c \"\$SERVE\" $LATE) </dev/null &" SERVE="$SERVE" \
   INPUT_WAIT_FOR="http://127.0.0.1:$LATE/" INPUT_WAIT_TIMEOUT=20
 SUB='down' STATE_OF=app-backgrounds-itself run_case app-backgrounds-itself-down
 sleep 1
