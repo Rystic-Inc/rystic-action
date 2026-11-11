@@ -158,7 +158,7 @@ cmd_check_inputs() {
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
-  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.40, or latest; not $INPUT_RYSTIC_VERSION"
+  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
   local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
     die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
@@ -265,7 +265,7 @@ cmd_up() {
       note "the gateway started again with --strict"
     fi
   elif [ "$(input STRICT)" = true ]; then
-    die "strict needs a stack-file with a service that sets intercept: true, and rystic up started no gateway. Interception in a stack file needs a rystic-version newer than 0.0.40."
+    die "strict needs a stack-file with a service that sets intercept: true, and rystic up started no gateway. Interception in a stack file needs rystic-version 0.0.41 or newer."
   fi
 }
 
