@@ -38,7 +38,7 @@ Store your license file as a repository secret, as JSON or base64:
 gh secret set RYSTIC_LICENSE < rystic-license.json
 ```
 
-The `start` and `run` commands never get the license. The simulators read it, and the registry takes it as the password.
+The simulators read the license, and the registry takes it as the password. It is not in the environment of your `start` and `run` commands, and the action removes its registry login when it finishes.
 
 ## Inputs
 

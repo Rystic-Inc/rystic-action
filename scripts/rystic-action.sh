@@ -209,7 +209,9 @@ cmd_up() {
 # license, behind the project's gateway when the stack intercepts.
 as_user() {
   workdir
-  unset RYSTIC_LICENSE INPUT_LICENSE
+  # The private Docker config holds the registry login, which is the license.
+  unset RYSTIC_LICENSE INPUT_LICENSE DOCKER_CONFIG
+  [ -z "$RUNNER_DOCKER_CONFIG" ] || export DOCKER_CONFIG=$RUNNER_DOCKER_CONFIG
   if [ "$(state_get mode)" = compose ]; then
     export COMPOSE_PROJECT_NAME COMPOSE_FILE
     COMPOSE_PROJECT_NAME=$(state_get project) COMPOSE_FILE=$(state_get file)

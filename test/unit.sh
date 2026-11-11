@@ -130,6 +130,8 @@ SUB='test' run_case run-fails INPUT_RUN='echo failing; exit 3'
 assert "run-fails: exit status is the test's" [ "$rc" = 3 ]
 SUB='test' run_case run-hides-license INPUT_RUN='[ -z "${RYSTIC_LICENSE:-}" ]' RYSTIC_LICENSE=x
 assert "run-hides-license: the test command gets no RYSTIC_LICENSE" [ "$rc" = 0 ]
+SUB='test' run_case run-hides-login INPUT_RUN='echo "config=${DOCKER_CONFIG:-unset}"'
+assert "run-hides-login: the test command gets the runner's Docker config, not the login's" grep -qx 'config=unset' <<<"$out"
 
 # The later steps get no inputs but the license: they read what check saved.
 expect_ok check-saves "$L" "$STACK" INPUT_RUN='echo "saved-run in $PWD"; exit 4'
