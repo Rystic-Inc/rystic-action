@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The steps of the Rystic action, one subcommand per step of action.yml:
 #
-#   check     validates the inputs and the license's shape, masks the license,
-#             and saves the other inputs for the later steps
+#   check     validates the inputs and the credential's shape, masks the
+#             credential, and saves the other inputs for the later steps
 #   install   installs the rystic CLI at rystic-version and puts it on PATH
-#   login     logs Docker in to registry.rystic.ai with the license
+#   login     logs Docker in to registry.rystic.ai with the credential
 #   up        starts the stack-file's simulators (rystic up) or the
 #             compose-file's services (docker compose up --wait)
 #   start     starts the start command in the background, then waits
@@ -14,7 +14,8 @@
 #   down      stops the app and tears the stack down
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
-# the later steps read what check saved, and only login and up get the license.
+# the later steps read what check saved. The credential is the license or the
+# API key (the token input), and only login and up get it.
 # The steps share $RYSTIC_ACTION_STATE (default $RUNNER_TEMP/rystic-action).
 set -euo pipefail
 
@@ -80,15 +81,41 @@ license_json() {
              then .[0] else error("not a license") end' <<<"$decoded" 2>/dev/null
 }
 
+# token: the token input without whitespace.
+token() { printf '%s' "${INPUT_TOKEN:-}" | tr -d '[:space:]'; }
+
+# credential_secret: what the registry and the stack get, the API key or the
+# license as one line of JSON.
+credential_secret() {
+  if [ "$(state_get credential)" = token ]; then token; else license_json "$INPUT_LICENSE"; fi
+}
+
 cmd_check() {
-  local lic=${INPUT_LICENSE:-} compact
-  case $lic in
-    *[![:space:]]*) ;;
-    *) die "the license input is empty. Pass your license from a repository secret, as in license: \${{ secrets.RYSTIC_LICENSE }}. Pull requests from forks get no secrets, so skip this step for them (the README shows how)." ;;
-  esac
-  [[ $lic != rys_* ]] || die "the license input holds an API key (rys_...). This action takes a license file: its JSON, or its base64."
+  local lic=${INPUT_LICENSE:-} tok credential=license compact
+  tok=$(token)
+  if [[ $lic != *[![:space:]]* && -z $tok ]]; then
+    die "neither license nor token is set. Pass one from a repository secret, as in license: \${{ secrets.RYSTIC_LICENSE }} or token: \${{ secrets.RYSTIC_TOKEN }}. Pull requests from forks get no secrets, so skip this step for them (the README shows how)."
+  fi
+  if [[ $lic == *[![:space:]]* && -n $tok ]]; then die "set license or token, not both"; fi
   local tool
   for tool in jq curl; do command -v "$tool" >/dev/null || die "$tool is not installed on this runner, and the action needs it"; done
+  if [ -n "$tok" ]; then
+    if ! [[ $tok =~ ^rys_[A-Za-z0-9_-]{43}$ ]]; then
+      if license_json "$INPUT_TOKEN" >/dev/null; then die "the token input holds a license file: pass it as license."; fi
+      die "the token input is not a Rystic API key (rys_ and 43 more characters)."
+    fi
+    echo "::add-mask::$tok"
+    credential=token
+  fi
+  [ "$credential" = token ] || cmd_check_license "$lic"
+
+  workdir
+  cmd_check_inputs "$credential"
+}
+
+cmd_check_license() {
+  local lic=$1 compact
+  [[ $lic != rys_* ]] || die "the license input holds an API key (rys_...): pass it as token."
   compact=$(license_json "$lic") || die "the license input is not a Rystic license: pass the license file's JSON, or its base64."
   # Masked whole, by the fields a tool might print alone, and by each line of
   # wrapped base64. A mask under 8 characters would hide that text log-wide.
@@ -98,8 +125,9 @@ cmd_check() {
     line=$(printf '%s' "$line" | tr -d '[:space:]')
     [ "${#line}" -lt 8 ] || echo "::add-mask::$line"
   done < <(printf '%s\n' "$compact" "$raw_lines"; jq -r '.payload, .signature' <<<"$compact")
+}
 
-  workdir
+cmd_check_inputs() {
   local stack=${INPUT_STACK_FILE:-} compose=${INPUT_COMPOSE_FILE:-} mode file
   if [ -n "$stack" ] && [ -n "$compose" ]; then die "set stack-file or compose-file, not both"; fi
   if [ -n "$stack" ]; then
@@ -136,6 +164,7 @@ cmd_check() {
   for name in $SAVED_INPUTS; do state_set "INPUT_$name" "$(eval "printf '%s' \"\${INPUT_$name:-}\"")"; done
   state_set workdir "$(pwd)"
   state_set mode "$mode"
+  state_set credential "$1"
   state_set file "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
   [ "$mode" = stack ] || state_set project "$(compose_project)"
   note "inputs ok: $mode-file $file"
@@ -170,10 +199,10 @@ cmd_login() {
     note "docker is not installed: skipping the registry login (a stack-file's native simulators do not need it)"
     return
   fi
-  # A private config keeps the license off the runner's own. It starts from the
-  # runner's registry logins, so a Compose file's other images still pull, but
-  # not its credential store, which would keep the license past the run.
-  local runner_config=${RUNNER_DOCKER_CONFIG:-$HOME/.docker} err license
+  # A private config keeps the credential off the runner's own. It starts from
+  # the runner's registry logins, so a Compose file's other images still pull,
+  # but not its credential store, which would keep the credential past the run.
+  local runner_config=${RUNNER_DOCKER_CONFIG:-$HOME/.docker} err secret user
   mkdir -p "$DOCKER_CONFIG"
   if [ -d "$runner_config/cli-plugins" ] && [ ! -e "$DOCKER_CONFIG/cli-plugins" ]; then
     ln -s "$runner_config/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
@@ -185,9 +214,11 @@ cmd_login() {
   if [ -z "${DOCKER_HOST:-}" ]; then
     state_set docker_host "$(runner_docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   fi
-  license=$(license_json "$INPUT_LICENSE")
-  if ! err=$(printf '%s' "$license" | docker login "$REGISTRY" -u license --password-stdin 2>&1); then
-    die "docker login to $REGISTRY refused the license (expired, revoked, or not a current license?): ${err//"$license"/<license>}"
+  # The user names the credential: -u license, or -u token for an API key.
+  user=$(state_get credential) secret=$(credential_secret)
+  user=${user:-license}
+  if ! err=$(printf '%s' "$secret" | docker login "$REGISTRY" -u "$user" --password-stdin 2>&1); then
+    die "docker login to $REGISTRY refused the $user (expired, revoked, or not a current one?): ${err//"$secret"/<$user>}"
   fi
   note "docker logged in to $REGISTRY"
 }
@@ -195,8 +226,15 @@ cmd_login() {
 cmd_up() {
   local file project timeout
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
-  RYSTIC_LICENSE=$(license_json "$INPUT_LICENSE")
-  export RYSTIC_LICENSE
+  # Only one: a simulator built for an API key refuses to start beside a license.
+  unset RYSTIC_LICENSE RYSTIC_TOKEN
+  if [ "$(state_get credential)" = token ]; then
+    RYSTIC_TOKEN=$(credential_secret)
+    export RYSTIC_TOKEN
+  else
+    RYSTIC_LICENSE=$(credential_secret)
+    export RYSTIC_LICENSE
+  fi
   if [ "$(state_get mode)" = compose ]; then
     if ! docker compose -p "$project" -f "$file" up -d --wait --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
@@ -229,8 +267,8 @@ cmd_up() {
 # license, behind the project's gateway when the stack intercepts.
 as_user() {
   workdir
-  # The private Docker config holds the registry login, which is the license.
-  unset RYSTIC_LICENSE INPUT_LICENSE DOCKER_CONFIG
+  # The private Docker config holds the registry login, which is the credential.
+  unset RYSTIC_LICENSE INPUT_LICENSE RYSTIC_TOKEN INPUT_TOKEN DOCKER_CONFIG
   [ -z "$RUNNER_DOCKER_CONFIG" ] || export DOCKER_CONFIG=$RUNNER_DOCKER_CONFIG
   if [ "$(state_get mode)" = compose ]; then
     export COMPOSE_PROJECT_NAME COMPOSE_FILE
@@ -294,8 +332,8 @@ cmd_wait() {
 }
 
 cmd_logs() {
-  # Compose reads the file's ${RYSTIC_LICENSE}; empty keeps it from warning.
-  export RYSTIC_LICENSE=${RYSTIC_LICENSE-}
+  # Compose reads the file's credential variable; empty keeps it from warning.
+  export RYSTIC_LICENSE=${RYSTIC_LICENSE-} RYSTIC_TOKEN=${RYSTIC_TOKEN-}
   mkdir -p "$LOGS"
   local mode project file
   mode=$(state_get mode) project=$(state_get project) file=$(state_get file)
@@ -321,7 +359,7 @@ cmd_logs() {
 }
 
 cmd_down() {
-  export RYSTIC_LICENSE=${RYSTIC_LICENSE-}
+  export RYSTIC_LICENSE=${RYSTIC_LICENSE-} RYSTIC_TOKEN=${RYSTIC_TOKEN-}
   local pid mode project file
   pid=$(state_get app_pid) mode=$(state_get mode) project=$(state_get project) file=$(state_get file)
   if [ -n "$pid" ]; then

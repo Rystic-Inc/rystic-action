@@ -7,8 +7,13 @@ branding:
 
 inputs:
   license:
-    description: Your Rystic license, the license file's JSON or its base64, from a repository secret.
-    required: true
+    description: Your Rystic license, the license file's JSON or its base64, from a repository secret. Set this or token.
+    required: false
+    default: ''
+  token:
+    description: Your Rystic API key (rys_...), from a repository secret. Set this or license.
+    required: false
+    default: ''
   rystic-version:
     description: The rystic CLI version to install, such as 0.0.40, or latest.
     required: false
@@ -50,8 +55,8 @@ inputs:
     default: ''
 
 # check saves the inputs for the later steps, and only login and up get the
-# license. The logs, their upload and the teardown run once check passed,
-# whatever failed or was cancelled after it.
+# license or token. The logs, their upload and the teardown run once check
+# passed, whatever failed or was cancelled after it.
 runs:
   using: composite
   steps:
@@ -60,6 +65,7 @@ runs:
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" check'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_TOKEN: ${{ inputs.token }}
         INPUT_RYSTIC_VERSION: ${{ inputs.rystic-version }}
         INPUT_STACK_FILE: ${{ inputs.stack-file }}
         INPUT_COMPOSE_FILE: ${{ inputs.compose-file }}
@@ -76,10 +82,12 @@ runs:
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" login'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_TOKEN: ${{ inputs.token }}
     - shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_TOKEN: ${{ inputs.token }}
     - shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
     - shell: bash

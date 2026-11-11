@@ -1,0 +1,17 @@
+# The token tests' Compose stack: compose-license.yaml, with the API key
+# in RYSTIC_TOKEN in place of the license.
+services:
+  github:
+    environment:
+      RYSTIC_TOKEN: ${RYSTIC_TOKEN}
+      RYSTIC_SCENARIO: github-pulls_bot_pr_queue
+    hostname: github
+    image: registry.rystic.ai/github-pulls-twin:0.0.19
+    init: true
+    labels:
+      ai.rystic.product: github-pulls-twin
+      ai.rystic.project: rystic-action-fixture
+      ai.rystic.service: github
+      ai.rystic.version: 0.0.19
+    ports:
+    - 20481:8080

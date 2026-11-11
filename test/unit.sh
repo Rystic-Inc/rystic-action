@@ -3,7 +3,7 @@
 # shellcheck disable=SC2016
 #
 # Tests of scripts/rystic-action.sh that need no license, no Docker and no
-# network: input checks, the license's shape, the app's wait and the test
+# network: input checks, the license's and token's shape, the app's wait and the test
 # command's exit status.
 #   test/unit.sh
 set -uo pipefail
@@ -14,6 +14,7 @@ trap 'rm -rf "$WORK"; [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null
 
 FAKE_LICENSE='{"payload":"eyJsaWNlbnNlZSI6InRlc3QifQ","signature":"c2lnbmF0dXJlLXNlY3JldA"}'
 FAKE_LICENSE_B64=$(printf '%s' "$FAKE_LICENSE" | base64 | tr -d '\n')
+FAKE_TOKEN=rys_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG
 touch "$WORK/rystic.yaml" "$WORK/compose.yaml"
 
 failures=0
@@ -72,9 +73,19 @@ STACK=INPUT_STACK_FILE=rystic.yaml
 COMPOSE=INPUT_COMPOSE_FILE=compose.yaml
 
 # --- the license ---------------------------------------------------------------
-expect_fail missing-license 'the license input is empty' "$STACK"
-expect_fail missing-license-names-forks 'forks' "$STACK"
-expect_fail api-key 'an API key' "$STACK" INPUT_LICENSE=rys_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG
+expect_fail missing-credential 'neither license nor token is set' "$STACK"
+expect_fail missing-credential-names-forks 'forks' "$STACK"
+expect_fail api-key-as-license 'pass it as token' "$STACK" INPUT_LICENSE="$FAKE_TOKEN"
+never_echoes api-key-as-license "$FAKE_TOKEN"
+expect_fail license-and-token 'set license or token, not both' "$STACK" INPUT_LICENSE="$FAKE_LICENSE" INPUT_TOKEN="$FAKE_TOKEN"
+expect_ok token "$STACK" INPUT_TOKEN="$FAKE_TOKEN"
+assert "token: masked" grep -qxF "::add-mask::$FAKE_TOKEN" <<<"$out"
+assert "token: saves the token credential" grep -qx token "$WORK/state-token/vars/credential"
+expect_ok token-with-newline "$STACK" INPUT_TOKEN="$FAKE_TOKEN"$'\n'
+expect_fail token-short 'the token input is not a Rystic API key' "$STACK" INPUT_TOKEN=rys_tooshort-secret
+never_echoes token-short rys_tooshort-secret
+expect_fail license-as-token 'pass it as license' "$STACK" INPUT_TOKEN="$FAKE_LICENSE"
+never_echoes license-as-token c2lnbmF0dXJlLXNlY3JldA
 expect_fail garbage-license 'is not a Rystic license' "$STACK" INPUT_LICENSE='hunter2-not-a-license'
 never_echoes garbage-license hunter2-not-a-license
 expect_fail json-without-signature 'is not a Rystic license' "$STACK" INPUT_LICENSE='{"payload":"x-secret-payload"}'
@@ -139,8 +150,8 @@ mkdir -p "$WORK/fakebin" "$WORK/runner-docker"
 printf '%s\n' '#!/usr/bin/env bash' \
   'case $1 in' \
   '  context) echo unix:///fake.sock ;;' \
-  '  login) cat >"$FAKE_DOCKER_OUT/stdin"; cp "$DOCKER_CONFIG/config.json" "$FAKE_DOCKER_OUT/config.json" 2>/dev/null ;;' \
-  'esac' 'exit 0' >"$WORK/fakebin/docker"
+  '  login) echo "$*" >"$FAKE_DOCKER_OUT/login-args"; cat >"$FAKE_DOCKER_OUT/stdin"; cp "$DOCKER_CONFIG/config.json" "$FAKE_DOCKER_OUT/config.json" 2>/dev/null ;;' \
+  'esac' 'echo "$*" >"$FAKE_DOCKER_OUT/args"' 'exit 0' >"$WORK/fakebin/docker"
 chmod +x "$WORK/fakebin/docker"
 echo '{"auths":{"ghcr.io":{"auth":"Z2hjcg=="}},"credsStore":"desktop","currentContext":"desktop-linux"}' >"$WORK/runner-docker/config.json"
 expect_ok login-state "$STACK" INPUT_LICENSE="$WRAPPED_B64"
@@ -151,6 +162,26 @@ assert "login: sends the license as one line" [ "$(wc -l <"$WORK/stdin" | tr -d 
 assert "login: sends the license's JSON" grep -qxF "$FAKE_LICENSE" "$WORK/stdin"
 assert "login: keeps the runner's registry logins" jq -e '.auths["ghcr.io"]' "$WORK/config.json"
 assert "login: drops the runner's context and credential store" jq -e '(.currentContext == null) and (.credsStore == null)' "$WORK/config.json"
+assert "login: as the license user" grep -q -- '-u license' "$WORK/login-args"
+expect_ok login-token-state "$STACK" INPUT_TOKEN="$FAKE_TOKEN"
+STATE_OF=login-token-state SUB='login' run_case login-token INPUT_TOKEN="$FAKE_TOKEN"$'\n' PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "login-token: passes" [ "$rc" = 0 ]
+assert "login-token: as the token user" grep -q -- '-u token' "$WORK/login-args"
+assert "login-token: sends the token alone" [ "$(cat "$WORK/stdin")" = "$FAKE_TOKEN" ]
+
+# --- what the stack is given, with a rystic that records it -----------------------------
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >"$FAKE_DOCKER_OUT/up-env"' \
+  'echo "{\"data\":{\"project\":\"p\",\"instances\":[]}}"' >"$WORK/fakebin/rystic"
+chmod +x "$WORK/fakebin/rystic"
+STATE_OF=login-token-state SUB='up' run_case up-token INPUT_TOKEN="$FAKE_TOKEN" RYSTIC_LICENSE=from-the-runner \
+  PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "up-token: passes" [ "$rc" = 0 ]
+assert "up-token: the stack gets RYSTIC_TOKEN and no RYSTIC_LICENSE" grep -qx "license=unset token=$FAKE_TOKEN" "$WORK/up-env"
+STATE_OF=login-state SUB='up' run_case up-license INPUT_LICENSE="$FAKE_LICENSE" RYSTIC_TOKEN=from-the-runner \
+  PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "up-license: passes" [ "$rc" = 0 ]
+assert "up-license: the stack gets RYSTIC_LICENSE and no RYSTIC_TOKEN" grep -qx "license=$FAKE_LICENSE token=unset" "$WORK/up-env"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
 
 # --- the app's wait ---------------------------------------------------------------
@@ -189,6 +220,8 @@ SUB='test' run_case run-pipefail INPUT_RUN='false | true'
 assert "run-pipefail: a failure inside a pipe fails the test" [ "$rc" != 0 ]
 SUB='test' run_case run-hides-license INPUT_RUN='[ -z "${RYSTIC_LICENSE:-}" ]' RYSTIC_LICENSE=x
 assert "run-hides-license: the test command gets no RYSTIC_LICENSE" [ "$rc" = 0 ]
+SUB='test' run_case run-hides-token INPUT_RUN='[ -z "${RYSTIC_TOKEN:-}${INPUT_TOKEN:-}" ]' RYSTIC_TOKEN=x INPUT_TOKEN=y
+assert "run-hides-token: the test command gets no token" [ "$rc" = 0 ]
 SUB='test' run_case run-hides-login INPUT_RUN='echo "config=${DOCKER_CONFIG:-unset}"'
 assert "run-hides-login: the test command gets the runner's Docker config, not the login's" grep -qx 'config=unset' <<<"$out"
 

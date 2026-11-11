@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Rystic-Inc/rystic-action@v1
         with:
-          license: ${{ secrets.RYSTIC_LICENSE }}
+          token: ${{ secrets.RYSTIC_TOKEN }}
           stack-file: rystic.yaml
           start: npm start
           wait-for: http://localhost:3000/health
@@ -22,32 +22,32 @@ The job fails when the test command fails.
 
 ## What it does
 
-1. Checks the inputs and the license's shape, and masks the license in the log.
+1. Checks the inputs and the credential's shape, and masks the credential in the log.
 2. Installs the `rystic` CLI at `rystic-version`.
-3. Logs Docker in to `registry.rystic.ai` with the license.
+3. Logs Docker in to `registry.rystic.ai` with the credential.
 4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait`.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
 7. Always: writes the logs, uploads them as an artifact, stops your app and tears the stack down, whether the tests passed, failed or were cancelled.
 
-## The license
+## The credential
 
-Store your license file as a repository secret, as JSON or base64:
+Give the action one of these, from a repository secret:
 
-```bash
-gh secret set RYSTIC_LICENSE < rystic-license.json
-```
+- **`token`**, an API key, on Free and Pro. Create a **Team (for CI)** key at [Account → API keys](https://www.rystic.ai/account/api-keys), so CI keeps working when a person leaves, then `gh secret set RYSTIC_TOKEN` and paste it at the prompt. The simulators check in with Rystic while they run, so the runner needs outbound HTTPS to `lease.rystic.ai`.
+- **`license`**, a license file, on Enterprise: `gh secret set RYSTIC_LICENSE < rystic-license.json`. JSON or base64 both work.
 
-The simulators read the license, and the registry takes it as the password. It is not in the environment of your `start` and `run` commands, and the action removes its registry login when it finishes.
+The action logs Docker in with the user `token` or `license` to match, and gives the stack `RYSTIC_TOKEN` or `RYSTIC_LICENSE`, never both. Neither is in the environment of your `start` and `run` commands, and the action removes its registry login when it finishes.
 
 ## Inputs
 
 | Input | Required | Default | What it does |
 |---|---|---|---|
-| `license` | yes | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
+| `token` | one of the two | | Your Rystic API key (`rys_…`). Pass it from a secret. |
+| `license` | one of the two | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
 | `rystic-version` | no | `0.0.40` | The `rystic` CLI to install: a version such as `0.0.40`, or `latest`. |
 | `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
-| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_LICENSE` for the file's `${RYSTIC_LICENSE}`. |
+| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. |
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
@@ -71,16 +71,18 @@ A stack file whose services set `intercept: true` routes your app's calls to the
 - `rystic-ps.txt`: the simulators that were running, with a stack file.
 - `compose.log`: `docker compose ps` and every service's log, with a Compose file.
 
-The logs name your license's holder and expiry date, never the license. On a public repository, anyone who can see the run can download them.
+The logs may name your license's holder and expiry date, never the license or the key. On a public repository, anyone who can see the run can download them.
 
-**Pull requests from forks.** GitHub gives a pull request from a fork no secrets, and Dependabot's pull requests none of your Actions secrets, so the action fails at its first step: `the license input is empty`. Skip the step for them:
+**Pull requests from forks.** GitHub gives a pull request from a fork no secrets, and Dependabot's pull requests none of your Actions secrets, so the action fails at its first step: `neither license nor token is set`. Skip the step for them:
 
 ```yaml
       - uses: Rystic-Inc/rystic-action@v1
         if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
 ```
 
-**`docker login to registry.rystic.ai refused the license`.** The license expired, was revoked, or was replaced. Store the current license file in the secret.
+**`docker login to registry.rystic.ai refused the token`** (or `the license`). The key was revoked, or the license expired or was replaced. Store a current one in the secret.
+
+**A simulator container exits at once, asking for a license or a key.** One image tag holds two builds: the registry serves the one for the credential that pulled it, a license's or an API key's. A runner that pulled the tag with the other credential keeps that build, so remove it (`docker image rm registry.rystic.ai/<product>:<version>`) or keep each runner on one credential. GitHub's hosted runners start empty, so this only happens on your own runners.
 
 **`rystic up exited ...`.** The message after it is the CLI's own, naming the stack file's problem. `rystic up -f rystic.yaml` reproduces it on your machine.
 
