@@ -2,6 +2,8 @@
 
 Run your tests against [Rystic](https://www.rystic.ai) simulators on every pull request. The action starts simulators of the APIs your app calls on the runner, starts your app, runs your test command, uploads every log, and tears it all down. Point your app at the simulators, by base URL or through [interception](#calls-to-the-real-hosts), and its calls to those APIs never reach the real services.
 
+With a Compose app, run `rystic compose up` on your machine once and commit the `rystic.yaml` it writes. Then the action needs only your key and your test command:
+
 ```yaml
 on: pull_request
 jobs:
@@ -9,6 +11,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: Rystic-Inc/rystic-action@v1
+        with:
+          token: ${{ secrets.RYSTIC_TOKEN }}
+          run: npm test
+```
+
+Without Compose, name the stack file and start your app on the runner:
+
+```yaml
       - uses: Rystic-Inc/rystic-action@v1
         with:
           token: ${{ secrets.RYSTIC_TOKEN }}
@@ -25,10 +36,15 @@ The job fails when the test command fails.
 1. Checks the inputs and the credential's shape, and masks the credential in the log.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. Logs Docker in to `registry.rystic.ai` with the credential.
-4. Starts the stack: a `rystic.yaml` with `rystic up`, or a Compose file with `docker compose up --wait --build`, which rebuilds the file's `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
+4. Starts the stack, one of three ways:
+   - With neither `stack-file` nor `compose-file`, it runs `rystic compose --frozen up -d --build` in `working-directory`, which must hold a `rystic.yaml`. That starts your own Compose files beside the simulators `rystic.yaml` lists, and waits for them to turn healthy. `--frozen` never changes `rystic.yaml`: when your app now needs a simulator the file lacks, the step fails and names it, and you run `rystic compose up` on your machine and commit the file.
+   - A `stack-file` with `rystic up`.
+   - A `compose-file` with `docker compose up --wait --build`.
+
+   Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
-7. Always: writes the logs, uploads them as an artifact, stops your app and tears the stack down, whether the tests passed, failed or were cancelled.
+7. Always: writes the logs, stops your app, tears the stack down, writes [the results](#the-results) and uploads the logs and results as an artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
 
 ## The credential
 
@@ -45,22 +61,62 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 |---|---|---|---|
 | `token` | one of the two | | Your Rystic API key (`rys_…`). Pass it from a secret. |
 | `license` | one of the two | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
-| `rystic-version` | no | `0.0.43` | The `rystic` CLI to install: a version such as `0.0.43`, or `latest`. |
-| `stack-file` | one of the two | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. |
-| `compose-file` | one of the two | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. |
+| `rystic-version` | no | `0.0.45` | The `rystic` CLI to install: a version such as `0.0.45`, or `latest`. `rystic compose` needs 0.0.45 or newer. |
+| `stack-file` | no | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. With neither this nor `compose-file`, the action runs `rystic compose` with the `rystic.yaml` in `working-directory`. |
+| `compose-file` | no | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. Set this or `stack-file`, not both. |
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `180` | Seconds to wait for the stack to come up, and again for `wait-for`. |
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
-| `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. |
+| `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact. The default is new each time, so a matrix's legs never collide; a name you set must be unique in the run. |
 
-`start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack.
+`start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack. With `rystic compose`, they get `COMPOSE_PROJECT_NAME`, so `rystic compose exec` and `rystic compose reset` reach the stack.
+
+## Outputs
+
+| Output | What it holds |
+|---|---|
+| `outcome` | `passed`, `failed` or `cancelled`. Empty when the action refused its inputs. |
+| `failing-step` | The first step that did not succeed: `install`, `login`, `up` (the stack), `start` (your app) or `run` (your tests). Empty when the run passed. |
+| `results` | The path of the run's `results.json`. |
+
+The action fails when the tests fail, so a later step that reads these needs `if: always()`. A later use of the action in the same job replaces `results.json`; copy it first to keep it.
+
+## The results
+
+After teardown the action writes `results.json`, uploads it in the logs artifact and adds a summary to the job's page:
+
+```json
+{
+  "schema": 1,
+  "simulators": [
+    {"name": "pay", "product": "stripe-twin", "requests": 12, "errors": 0, "unmatched": 1,
+     "unsupported": [{"method": "POST", "route": "/v1/terminal/readers", "requests": 2}]}
+  ],
+  "gateway": {
+    "tallied": true,
+    "started_at": "2026-11-12T17:00:00Z",
+    "refused_hosts": [
+      {"host": "api.resend.com", "requests": 3, "simulated_by": ["resend-twin"], "add": ["resend"]}
+    ],
+    "truncated": false
+  },
+  "outcome": "failed",
+  "failing_step": "run"
+}
+```
+
+- `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
+- With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
+- A reader ignores keys it does not know, and refuses another `schema`.
 
 ## Calls to the real hosts
 
 A stack file whose services set `intercept: true` routes your app's calls to the vendors' own hosts, such as `api.stripe.com`, to the simulators, with no change to your app's base URLs. The action then runs `start` and `run` through `rystic exec`, which sets the proxy and certificate variables. `strict: true`, or `gateway: {strict: true}` in the stack file, refuses every other host. Without it, calls to hosts no simulator covers go out as usual, and so does every call with a `compose-file`, whose own `rystic-gateway` service only routes apps inside Compose. This needs `rystic-version` 0.0.41 or newer; older versions of `rystic up` refuse the `intercept` key.
+
+With `rystic compose`, your Compose services reach the vendors' hosts through the stack's gateway, which routes each host a simulator in `rystic.yaml` covers to that simulator and refuses the hosts of the vendors Rystic simulates that `rystic.yaml` lacks; teardown names each in the gap report. Their network has no other route out unless `rystic.yaml` sets `gateway: {egress: open}`: a call through the proxy to any other host goes out under the gateway's policy, and one that ignores the proxy fails.
 
 ## Troubleshooting
 
@@ -69,7 +125,8 @@ A stack file whose services set `intercept: true` routes your app's calls to the
 - `app.log`: your app's output.
 - `rystic/*.log`: each simulator's log, and `rystic/gateway/*.log` for the gateway's, with a stack file.
 - `rystic-ps.txt`: the simulators that were running, with a stack file.
-- `compose.log`: `docker compose ps` and every service's log, with a Compose file.
+- `compose.log`: `docker compose ps` and every service's log, with a Compose file or `rystic compose`.
+- `results.json`: [the results](#the-results).
 
 The logs may name your license's holder and expiry date, never the license or the key. On a public repository, anyone who can see the run can download them.
 
@@ -86,9 +143,13 @@ The logs may name your license's holder and expiry date, never the license or th
 
 **`rystic up exited ...`.** The message after it is the CLI's own, naming the stack file's problem. `rystic up -f rystic.yaml` reproduces it on your machine.
 
+**`rystic compose up exited ...`.** The CLI's own message is in the lines above it. When it says a simulator is detected but not in `rystic.yaml`, your app now calls a vendor the file doesn't list: run `rystic compose up` on your machine and commit `rystic.yaml`. `rystic compose --frozen up` reproduces the step.
+
+**`no rystic.yaml in ...`.** With neither `stack-file` nor `compose-file`, the action runs `rystic compose` and needs a `rystic.yaml` in `working-directory`. Run `rystic compose up` on your machine and commit the file it writes, or set `working-directory` to the directory that holds it.
+
 **`wait-for: ... did not answer`, or `the app exited`.** The step prints the last 50 lines of your app's output. A common cause is an app listening on a different port than `wait-for` names.
 
-**Runners.** The action runs on Linux and macOS runners. A `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own. Runners that share one Docker daemon share its host ports too: with a Compose file that publishes fixed host ports, put your own lock around the job, so two runs never hold the ports at once. The same goes for a `build:` service that names a fixed `image:` tag, which two runs would both build and tag; without `image:`, each run's build gets its own name.
+**Runners.** The action runs on Linux and macOS runners. `rystic compose`, a `compose-file`, or a stack file service with `runner: docker`, needs Docker, which GitHub's Linux runners have and its macOS runners don't. Two jobs on one self-hosted machine share its ports, so give each stack its own. Runners that share one Docker daemon share its host ports too: with a Compose file that publishes fixed host ports, put your own lock around the job, so two runs never hold the ports at once. The same goes for a `build:` service that names a fixed `image:` tag, which two runs would both build and tag; without `image:`, each run's build gets its own name.
 
 ## License
 

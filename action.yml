@@ -15,15 +15,15 @@ inputs:
     required: false
     default: ''
   rystic-version:
-    description: The rystic CLI version to install, such as 0.0.43, or latest.
+    description: The rystic CLI version to install, such as 0.0.45, or latest.
     required: false
-    default: 0.0.43
+    default: 0.0.45
   stack-file:
-    description: A rystic.yaml stack file to start with `rystic up`. Set this or compose-file.
+    description: A rystic.yaml stack file to start with `rystic up`. With neither this nor compose-file, the action runs `rystic compose --frozen up` with the working directory's rystic.yaml.
     required: false
     default: ''
   compose-file:
-    description: A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. Set this or stack-file.
+    description: A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. With neither this nor stack-file, the action runs `rystic compose --frozen up` with the working directory's rystic.yaml.
     required: false
     default: ''
   start:
@@ -42,7 +42,7 @@ inputs:
     description: The command that runs your tests. Its exit status is the step's.
     required: true
   strict:
-    description: 'With a stack-file whose services set `intercept: true`, refuse every host no simulator covers.'
+    description: 'With a stack-file whose services set `intercept: true`, refuse every host no simulator covers. With rystic compose, set `gateway: {strict: true}` in rystic.yaml instead.'
     required: false
     default: 'false'
   working-directory:
@@ -54,9 +54,21 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  outcome:
+    description: passed, failed or cancelled.
+    value: ${{ steps.report.outputs.outcome }}
+  failing-step:
+    description: The first step that did not succeed (install, login, up, start or run), or empty when the run passed.
+    value: ${{ steps.report.outputs.failing-step }}
+  results:
+    description: The path of the run's results.json, also in the logs artifact.
+    value: ${{ steps.report.outputs.results }}
+
 # check saves the inputs for the later steps, and only login and up get the
-# license or token. The logs, their upload and the teardown run once check
-# passed, whatever failed or was cancelled after it.
+# license or token. The logs, the teardown, the report and the upload run once
+# check passed, whatever failed or was cancelled after it. The teardown comes
+# before the upload, since rystic compose down writes the results.
 runs:
   using: composite
   steps:
@@ -76,26 +88,44 @@ runs:
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
-    - shell: bash
+    - id: install
+      shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
-    - shell: bash
+    - id: login
+      shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" login'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
-    - shell: bash
+    - id: up
+      shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
-    - shell: bash
+    - id: start
+      shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
-    - shell: bash
+    - id: run
+      shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" test'
     - id: logs
       if: always() && steps.check.outcome == 'success'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" logs'
+    - if: always() && steps.check.outcome == 'success'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" down'
+    - id: report
+      if: always() && steps.check.outcome == 'success'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" report'
+      env:
+        OUTCOME_INSTALL: ${{ steps.install.outcome }}
+        OUTCOME_LOGIN: ${{ steps.login.outcome }}
+        OUTCOME_UP: ${{ steps.up.outcome }}
+        OUTCOME_START: ${{ steps.start.outcome }}
+        OUTCOME_RUN: ${{ steps.run.outcome }}
     # A failed upload is an error in the log, never a failed test run.
     - if: always() && steps.check.outcome == 'success'
       continue-on-error: true
@@ -105,7 +135,4 @@ runs:
         path: ${{ runner.temp }}/rystic-action/logs
         if-no-files-found: ignore
         retention-days: 7
-    - if: always() && steps.check.outcome == 'success'
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" down'
 

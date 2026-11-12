@@ -5,13 +5,17 @@
 #             credential, and saves the other inputs for the later steps
 #   install   installs the rystic CLI at rystic-version and puts it on PATH
 #   login     logs Docker in to registry.rystic.ai with the credential
-#   up        starts the stack-file's simulators (rystic up) or the
-#             compose-file's services (docker compose up --wait)
+#   up        starts the stack: the stack-file's simulators (rystic up), the
+#             compose-file's services (docker compose up --wait), or with
+#             neither, the app's Compose files beside the simulators the
+#             working directory's rystic.yaml pins (rystic compose --frozen up)
 #   start     starts the start command in the background, then waits
 #   wait      waits for the wait-for URL to answer
 #   test      runs the run command; exits with its status
 #   logs      writes the simulators', gateway's, Compose services' and app's logs
 #   down      stops the app and tears the stack down
+#   report    writes results.json, the step outputs and the job summary from
+#             the steps' outcomes and the results rystic compose wrote
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
@@ -29,6 +33,8 @@ export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
 SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME'
+# The first CLI with rystic compose.
+COMPOSE_CLI_VERSION=0.0.45
 
 die() {
   echo "::error title=rystic-action::$*"
@@ -94,7 +100,7 @@ cmd_check() {
   local lic=${INPUT_LICENSE:-} tok credential=license compact
   tok=$(token)
   if [[ $lic != *[![:space:]]* && -z $tok ]]; then
-    die "neither license nor token is set. Pass one from a repository secret, as in license: \${{ secrets.RYSTIC_LICENSE }} or token: \${{ secrets.RYSTIC_TOKEN }}. Pull requests from forks get no secrets, so skip this step for them (the README shows how)."
+    die "neither license nor token is set. To fix it, add your Rystic API key as the repository secret RYSTIC_TOKEN: create a Team (for CI) key at https://www.rystic.ai/account/api-keys, run gh secret set RYSTIC_TOKEN and paste it, and pass it as token: \${{ secrets.RYSTIC_TOKEN }} (or pass a license file as license: \${{ secrets.RYSTIC_LICENSE }}). Pull requests from forks get no secrets, so skip this step for them (the README shows how)."
   fi
   if [[ $lic == *[![:space:]]* && -n $tok ]]; then die "set license or token, not both"; fi
   local tool
@@ -134,8 +140,10 @@ cmd_check_inputs() {
     mode=stack file=$stack
   elif [ -n "$compose" ]; then
     mode=compose file=$compose
+  elif [ -f rystic.yaml ]; then
+    mode=rystic-compose file=rystic.yaml
   else
-    die "set stack-file or compose-file: a rystic.yaml to start with rystic up, or a Compose file to start with docker compose"
+    die "no rystic.yaml in $(pwd): run rystic compose up on your machine and commit the rystic.yaml it writes, or set stack-file or compose-file"
   fi
   [ -f "$file" ] || die "$mode-file $file: no such file under $(pwd)"
   # The variable itself, not RYSTIC_TOKEN_FILE or a comment; one process, as
@@ -153,12 +161,18 @@ cmd_check_inputs() {
   if [ "$INPUT_STRICT" = true ] && [ "$mode" = compose ]; then
     die "strict applies to a stack-file. In a Compose file, the rystic-gateway service's command holds the policy (rystic export compose writes it from the stack file's gateway: {strict: true})."
   fi
+  if [ "$INPUT_STRICT" = true ] && [ "$mode" = rystic-compose ]; then
+    die "strict applies to a stack-file. With rystic compose, rystic.yaml holds the policy: set gateway: {strict: true} there."
+  fi
   case ${INPUT_WAIT_FOR:-} in
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
   [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
+  if [ "$mode" = rystic-compose ] && [ "$INPUT_RYSTIC_VERSION" != latest ] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
+    die "rystic compose needs rystic-version $COMPOSE_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION. With neither stack-file nor compose-file set, the action runs rystic compose with rystic.yaml."
+  fi
   local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
     die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
@@ -173,7 +187,21 @@ cmd_check_inputs() {
   state_set credential "$1"
   state_set file "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
   [ "$mode" = stack ] || state_set project "$(compose_project)"
-  note "inputs ok: $mode-file $file"
+  if [ "$mode" = rystic-compose ]; then note "inputs ok: rystic compose with $file"; else note "inputs ok: $mode-file $file"; fi
+}
+
+# version_before A B: version A (x.y.z) is older than version B.
+version_before() {
+  local IFS=. a b i
+  read -r -a a <<<"$1"
+  read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    if [ "$((10#${a[i]}))" != "$((10#${b[i]}))" ]; then
+      [ "$((10#${a[i]}))" -lt "$((10#${b[i]}))" ]
+      return
+    fi
+  done
+  return 1
 }
 
 # compose_project: COMPOSE_PROJECT_NAME, else one name per run, job and attempt.
@@ -201,7 +229,10 @@ cmd_install() {
 
 cmd_login() {
   if ! command -v docker >/dev/null; then
-    [ "$(state_get mode)" = stack ] || die "docker is not installed on this runner, and a compose-file needs it"
+    case $(state_get mode) in
+      compose) die "docker is not installed on this runner, and a compose-file needs it" ;;
+      rystic-compose) die "docker is not installed on this runner, and rystic compose needs it" ;;
+    esac
     note "docker is not installed: skipping the registry login (a stack-file's native simulators do not need it)"
     return
   fi
@@ -241,6 +272,10 @@ cmd_up() {
     RYSTIC_LICENSE=$(credential_secret)
     export RYSTIC_LICENSE
   fi
+  if [ "$(state_get mode)" = rystic-compose ]; then
+    cmd_up_rystic_compose "$project" "$timeout"
+    return
+  fi
   if [ "$(state_get mode)" = compose ]; then
     # --build: a same-tag image left on a persistent runner would test old code.
     if ! docker compose -p "$project" -f "$file" up -d --wait --build --wait-timeout "$timeout"; then
@@ -270,6 +305,26 @@ cmd_up() {
   fi
 }
 
+# cmd_up_rystic_compose PROJECT TIMEOUT: starts the app's Compose files with
+# the simulators rystic.yaml pins, which --frozen keeps as committed. The
+# marker dates the start, so report never takes an earlier run's results.
+cmd_up_rystic_compose() {
+  local rc=0
+  workdir
+  export COMPOSE_PROJECT_NAME=$1
+  : >"$STATE/up-started"
+  rystic compose --frozen up -d --build --wait-timeout "$2" || rc=$?
+  if [ "$rc" != 0 ]; then
+    die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. A simulator rystic.yaml lacks is added by running rystic compose up on your machine and committing rystic.yaml."
+  fi
+}
+
+# rystic_compose_ran: rystic compose up got as far as writing its overlay.
+rystic_compose_ran() {
+  [ "$(state_get mode)" = rystic-compose ] && [ -f "$STATE/up-started" ] &&
+    [ -f "$(dirname "$(state_get file)")/.rystic/docker-compose.yaml" ] && command -v rystic >/dev/null
+}
+
 # as_user CMD: runs CMD with bash in the working directory, without the
 # license, behind the project's gateway when the stack intercepts.
 as_user() {
@@ -277,10 +332,16 @@ as_user() {
   # The private Docker config holds the registry login, which is the credential.
   unset RYSTIC_LICENSE INPUT_LICENSE RYSTIC_TOKEN INPUT_TOKEN DOCKER_CONFIG
   [ -z "$RUNNER_DOCKER_CONFIG" ] || export DOCKER_CONFIG=$RUNNER_DOCKER_CONFIG
-  if [ "$(state_get mode)" = compose ]; then
-    export COMPOSE_PROJECT_NAME COMPOSE_FILE
-    COMPOSE_PROJECT_NAME=$(state_get project) COMPOSE_FILE=$(state_get file)
-  fi
+  case $(state_get mode) in
+    compose)
+      export COMPOSE_PROJECT_NAME COMPOSE_FILE
+      COMPOSE_PROJECT_NAME=$(state_get project) COMPOSE_FILE=$(state_get file)
+      ;;
+    rystic-compose)
+      export COMPOSE_PROJECT_NAME
+      COMPOSE_PROJECT_NAME=$(state_get project)
+      ;;
+  esac
   # The shell GitHub runs a step's run with; exec keeps the gateway's policy.
   local sh=(bash --noprofile --norc -eo pipefail -c "$1")
   [ "$(state_get gateway)" != 1 ] || exec rystic exec --project "$(state_get project)" -- "${sh[@]}"
@@ -351,6 +412,10 @@ cmd_logs() {
   if [ "$mode" = stack ] && [ -n "$project" ] && command -v rystic >/dev/null; then
     rystic ps --project "$project" >"$LOGS/rystic-ps.txt" 2>&1 || true
   fi
+  if rystic_compose_ran; then
+    (workdir && export COMPOSE_PROJECT_NAME=$project &&
+      { rystic compose ps -a; echo; rystic compose logs --no-color --timestamps; }) >"$LOGS/compose.log" 2>&1 || true
+  fi
   # The simulators' logs, and the gateway's under gateway/.
   if [ -d "$RYSTIC_HOME/run" ]; then
     (cd "$RYSTIC_HOME/run" && find . -name '*.log' | while read -r f; do
@@ -377,6 +442,11 @@ cmd_down() {
     docker compose -p "$project" -f "$file" down -v --remove-orphans --rmi local ||
       echo "::warning title=rystic-action::the Compose stack's teardown failed; its containers may still run on this runner"
   fi
+  # down prints the gap report and writes .rystic/results.json.
+  if rystic_compose_ran; then
+    (workdir && COMPOSE_PROJECT_NAME=$project rystic compose down -v --remove-orphans --rmi local) ||
+      echo "::warning title=rystic-action::rystic compose down failed; the stack's containers may still run on this runner"
+  fi
   if [ "$mode" = stack ] && command -v rystic >/dev/null; then
     if [ -n "$project" ]; then
       rystic down --project "$project" || echo "::warning title=rystic-action::rystic down failed; simulators may still run on this runner"
@@ -390,10 +460,87 @@ cmd_down() {
   rm -rf "$DOCKER_CONFIG"
 }
 
+# cmd_report: the outcome (passed, failed or cancelled) and the first step of
+# install, login, up, start and run that did not succeed, from OUTCOME_<STEP>.
+# It adds both to the results rystic compose wrote in this run, or to empty
+# ones, and writes them to the logs, the step outputs and the job summary.
+cmd_report() {
+  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$LOGS/results.json
+  for pair in "install:${OUTCOME_INSTALL:-}" "login:${OUTCOME_LOGIN:-}" "up:${OUTCOME_UP:-}" "start:${OUTCOME_START:-}" "run:${OUTCOME_RUN:-}"; do
+    [ "${pair#*:}" != success ] || continue
+    failing=${pair%%:*}
+    if [ "${pair#*:}" = failure ]; then outcome=failed; else outcome=cancelled; fi
+    break
+  done
+  mode=$(state_get mode)
+  if [ "$mode" = rystic-compose ]; then
+    cli=$(dirname "$(state_get file)")/.rystic/results.json
+    if [ -f "$cli" ] && [ -f "$STATE/up-started" ] && [ "$cli" -nt "$STATE/up-started" ]; then
+      if results=$(jq -ce -s 'if length == 1 and (.[0] | type == "object") and .[0].schema == 1
+          and ((.[0].simulators // []) | type == "array") and ((.[0].gateway // {}) | type == "object")
+          then .[0] | .simulators //= [] | .gateway //= {tallied: false} else error("not a results file") end' "$cli" 2>/dev/null); then
+        fresh=1
+      else
+        results=''
+        echo "::warning title=rystic-action::$cli is not a schema 1 results file, so the report leaves the simulators' counts out"
+      fi
+    fi
+  fi
+  results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
+  mkdir -p "$LOGS"
+  jq --arg o "$outcome" --arg s "$failing" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}' <<<"$results" >"$out"
+  # Each teardown replaces the file whole, so the outcome joins this run's counts only.
+  if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
+    echo "::warning title=rystic-action::the outcome could not be added to $cli"
+  fi
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'outcome=%s\nfailing-step=%s\nresults=%s\n' "$outcome" "$failing" "$out" >>"$GITHUB_OUTPUT"
+  fi
+  note "outcome: $outcome${failing:+ at $failing}; results: $out"
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+  report_summary "$outcome" "$failing" "$mode" "$fresh" <"$out" >>"$GITHUB_STEP_SUMMARY" ||
+    echo "::warning title=rystic-action::the job summary could not be written"
+}
+
+# report_summary OUTCOME FAILING MODE FRESH: the job summary's Markdown for the
+# results on stdin. A name or route loses its backticks and line breaks, and
+# escapes |, so it stays in its table cell or line.
+report_summary() {
+  echo "### Rystic: $1${2:+ at $2}"
+  echo
+  if [ "$3" = rystic-compose ] && [ -z "$4" ]; then
+    echo "rystic compose wrote no results for this run, so the simulators' counts are left out."
+    echo
+  fi
+  jq -r '
+    def clean: tostring | gsub("[`\r]"; "") | gsub("\n"; " ") | gsub("\\|"; "\\|");
+    def n: if type == "number" then . else 0 end;
+    def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
+    [.simulators[]? | objects] as $s
+    | [.gateway.refused_hosts[]? | objects] as $h
+    | if .gateway.tallied != true then
+        (if $s == [] and $h == [] then empty else "The gateway kept no count of this run'"'"'s calls." end)
+      else
+        "| Simulator | Product | Calls | Server errors | No operation matched | Unsupported calls |",
+        "|---|---|---:|---:|---:|---:|",
+        ($s[] | "| \(.name // "" | clean) | \(.product // "" | clean) | \(.requests | n) | \(.errors | n) | \(.unmatched | n) | \([.unsupported[]? | objects | .requests | n] | add // 0) |"),
+        ([$s[] | (.name // "" | clean) as $name | .unsupported[]? | objects
+          | "- \($name): \(.method // "" | clean) \(.route // "" | clean) (\(.requests | calls))"] as $u
+          | if $u == [] then empty else "", "Calls the simulators do not support yet:", "", $u[] end),
+        (if $h == [] then empty else "", "Hosts the gateway refused:", "",
+          ($h[] | "- \(.host // "" | clean) (\(.requests | calls))"
+            + (if (.add | type) == "array" and (.add | length) > 0
+               then ": add its simulator with `rystic compose add \([.add[] | clean] | join(" "))`" else "" end)) end),
+        (if .gateway.truncated == true then "", "The count reached its limits, so it is incomplete." else empty end)
+      end'
+  echo
+  echo "The full results are results.json in the logs artifact."
+}
+
 docker_host
 case ${1:-} in
-  check | install | login | up | start | wait | logs | down) "cmd_$1" ;;
+  check | install | login | up | start | wait | logs | down | report) "cmd_$1" ;;
   test) as_user "$(input RUN)" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down" ;;
+  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report" ;;
 esac

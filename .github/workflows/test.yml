@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: test/unit.sh
 
+  # Runs the action with inputs it must refuse, and with a well-formed API key
+  # the registry refuses, which must fail at login and say so in the outputs.
   refuses-bad-inputs:
     runs-on: ubuntu-latest
     steps:
@@ -51,13 +53,38 @@ jobs:
           stack-file: test/fixture/rystic.yaml
           compose-file: test/fixture/compose-license.yaml
           run: 'true'
-      - name: both runs failed
+      - id: no-rystic-yaml
+        uses: ./
+        continue-on-error: true
+        with:
+          token: rys_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG
+          working-directory: test
+          run: 'true'
+      # test/fixture holds a rystic.yaml, so with neither file input the action runs rystic compose.
+      - id: refused-token
+        uses: ./
+        continue-on-error: true
+        with:
+          token: rys_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG
+          working-directory: test/fixture
+          run: 'true'
+          logs-name: rystic-logs-refused-token
+      - name: every run failed, and the refused key at login
         run: |
           [ "$NO_LICENSE" = failure ] || { echo "::error::a missing license did not fail the action ($NO_LICENSE)"; exit 1; }
           [ "$TWO_STACKS" = failure ] || { echo "::error::stack-file and compose-file together did not fail the action ($TWO_STACKS)"; exit 1; }
+          [ "$NO_RYSTIC_YAML" = failure ] || { echo "::error::no file input and no rystic.yaml did not fail the action ($NO_RYSTIC_YAML)"; exit 1; }
+          [ "$REFUSED" = failure ] || { echo "::error::a refused API key did not fail the action ($REFUSED)"; exit 1; }
+          [ "$REFUSED_OUTCOME/$REFUSED_STEP" = failed/login ] || { echo "::error::a refused API key reported $REFUSED_OUTCOME at $REFUSED_STEP, not failed at login"; exit 1; }
+          jq -e '.schema == 1 and .outcome == "failed" and .failing_step == "login"' "$REFUSED_RESULTS"
         env:
           NO_LICENSE: ${{ steps.no-license.outcome }}
           TWO_STACKS: ${{ steps.two-stacks.outcome }}
+          NO_RYSTIC_YAML: ${{ steps.no-rystic-yaml.outcome }}
+          REFUSED: ${{ steps.refused-token.outcome }}
+          REFUSED_OUTCOME: ${{ steps.refused-token.outputs.outcome }}
+          REFUSED_STEP: ${{ steps.refused-token.outputs.failing-step }}
+          REFUSED_RESULTS: ${{ steps.refused-token.outputs.results }}
 
   # Runs the action against the fixture app and the GitHub simulator, once
   # passing and once with a test that fails, per stack and credential. A leg
