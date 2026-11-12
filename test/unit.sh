@@ -109,6 +109,8 @@ COMPOSE=INPUT_COMPOSE_FILE=compose.yaml
 # --- the license ---------------------------------------------------------------
 expect_fail missing-credential 'neither license nor token is set' "$STACK"
 expect_fail missing-credential-names-forks 'forks' "$STACK"
+expect_fail missing-credential-names-the-secret 'add your Rystic API key as the repository secret RYSTIC_TOKEN' "$STACK"
+assert "missing-credential: says where to create a key" grep -qF 'https://www.rystic.ai/account/api-keys' <<<"$out"
 expect_fail api-key-as-license 'pass it as token' "$STACK" INPUT_LICENSE="$FAKE_TOKEN"
 never_echoes api-key-as-license "$FAKE_TOKEN"
 expect_fail license-and-token 'set license or token, not both' "$STACK" INPUT_LICENSE="$FAKE_LICENSE" INPUT_TOKEN="$FAKE_TOKEN"
@@ -164,7 +166,10 @@ expect_fail jq-missing 'jq is not installed' "$STACK" INPUT_LICENSE="$FAKE_LICEN
 
 # --- the stack -----------------------------------------------------------------
 L=INPUT_LICENSE=$FAKE_LICENSE
-expect_fail no-stack 'set stack-file or compose-file' "$L"
+mkdir -p "$WORK/empty"
+expect_fail no-stack 'no rystic.yaml in' "$L" INPUT_WORKING_DIRECTORY="$WORK/empty"
+assert "no-stack: says to commit the file rystic compose up writes" grep -qF 'run rystic compose up on your machine and commit' <<<"$out"
+assert "no-stack: names stack-file and compose-file" grep -qF 'or set stack-file or compose-file' <<<"$out"
 expect_fail both-stacks 'set stack-file or compose-file, not both' "$L" "$STACK" "$COMPOSE"
 expect_fail stack-file-missing 'stack-file nope.yaml: no such file' "$L" INPUT_STACK_FILE=nope.yaml
 expect_fail compose-file-missing 'compose-file nope.yaml: no such file' "$L" INPUT_COMPOSE_FILE=nope.yaml
@@ -193,6 +198,11 @@ assert "logs-name-default: two uses in one run get two names" [ "$(cat "$WORK/ou
 expect_ok logs-name-given "$L" "$STACK" INPUT_LOGS_NAME=mine
 SUB='logs' STATE_OF=logs-name-given run_case logs-name-given-out GITHUB_OUTPUT="$WORK/out-c"
 assert "logs-name-given: is the name" grep -qx 'name=mine' "$WORK/out-c"
+# The name is out before anything that can fail, so the uploads never fall back to one name.
+expect_ok logs-name-first-state "$L" "$STACK"
+rm -rf "$WORK/state-logs-name-first-state/logs" && : >"$WORK/state-logs-name-first-state/logs"
+SUB='logs' STATE_OF=logs-name-first-state run_case logs-name-first GITHUB_OUTPUT="$WORK/out-d" GITHUB_JOB=test
+assert "logs-name-first: names the artifact though the logs could not be written" grep -q '^name=rystic-logs-test-' "$WORK/out-d"
 
 # --- the registry login, with a docker that records what it is given -------------------
 mkdir -p "$WORK/fakebin" "$WORK/runner-docker"
@@ -246,6 +256,183 @@ rm -f "$WORK/args"
 STATE_OF=compose-only SUB='down' run_case down-compose PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "down-compose: removes the run's built images" grep -qE '^compose .* down .*--rmi local( |$)' "$WORK/args"
 expect_ok strict-with-stack "$L" "$STACK" INPUT_STRICT=true
+
+# --- rystic compose: neither file set, and rystic.yaml in the working directory ------
+mkdir -p "$WORK/app" "$WORK/rc"
+touch "$WORK/app/rystic.yaml"
+APP=INPUT_WORKING_DIRECTORY=$WORK/app
+T=INPUT_TOKEN=$FAKE_TOKEN
+expect_ok rystic-compose "$T" "$APP"
+assert "rystic-compose: saves the rystic-compose mode" grep -qx rystic-compose "$WORK/state-rystic-compose/vars/mode"
+assert "rystic-compose: saves rystic.yaml" grep -qxF "$WORK/app/rystic.yaml" "$WORK/state-rystic-compose/vars/file"
+expect_ok rystic-compose-latest "$T" "$APP" INPUT_RYSTIC_VERSION=latest
+expect_ok rystic-compose-cli-0.0.45 "$T" "$APP" INPUT_RYSTIC_VERSION=0.0.45
+# Compared as numbers: 0.0.100 is newer than 0.0.45, 0.0.9 older.
+expect_ok rystic-compose-cli-0.0.100 "$T" "$APP" INPUT_RYSTIC_VERSION=0.0.100
+expect_ok rystic-compose-cli-1.0.0 "$T" "$APP" INPUT_RYSTIC_VERSION=1.0.0
+for v in 0.0.44 0.0.9 0.0.4 0.0.43; do
+  expect_fail "rystic-compose-cli-$v" 'rystic compose needs rystic-version 0.0.45 or newer' "$T" "$APP" INPUT_RYSTIC_VERSION=$v
+done
+expect_fail rystic-compose-strict 'strict applies to a stack-file' "$T" "$APP" INPUT_STRICT=true
+# A file input wins over the rystic.yaml beside it.
+expect_ok stack-file-beside-rystic-yaml "$T" "$APP" INPUT_STACK_FILE=rystic.yaml
+assert "stack-file-beside-rystic-yaml: keeps the stack mode" grep -qx stack "$WORK/state-stack-file-beside-rystic-yaml/vars/mode"
+
+# A rystic that records how it was called, in place of the CLI.
+mkdir -p "$WORK/fakecompose"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "$*" >>"$FAKE_OUT/rystic-args"' \
+  'echo "pwd=$PWD project=${COMPOSE_PROJECT_NAME:-unset} license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >>"$FAKE_OUT/rystic-env"' \
+  'case " $* " in' \
+  '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && : >.rystic/docker-compose.yaml ;;' \
+  '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
+  '  *" logs "*) echo "a service log line" ;;' \
+  '  *" ps "*) echo "NAME STATUS" ;;' \
+  'esac' >"$WORK/fakecompose/rystic"
+chmod +x "$WORK/fakecompose/rystic"
+FC=PATH=$WORK/fakecompose:$PATH
+RC_OUT=FAKE_OUT=$WORK/rc
+expect_ok rystic-compose-up-state "$T" "$APP" GITHUB_RUN_ID=42 GITHUB_JOB=test GITHUB_RUN_ATTEMPT=1
+STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up "$T" RYSTIC_LICENSE=from-the-runner "$FC" "$RC_OUT"
+assert "rystic-compose-up: passes" [ "$rc" = 0 ]
+assert "rystic-compose-up: runs rystic compose --frozen up, detached and built" grep -qx 'compose --frozen up -d --build --wait-timeout 5' "$WORK/rc/rystic-args"
+assert "rystic-compose-up: in the working directory, under the run's own project, with the token alone" \
+  grep -qxF "pwd=$WORK/app project=rystic-42-test-1 license=unset token=$FAKE_TOKEN" "$WORK/rc/rystic-env"
+assert "rystic-compose-up: the overlay is there" [ -f "$WORK/app/.rystic/docker-compose.yaml" ]
+rm -f "$WORK/rc/"*
+SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-logs "$FC" "$RC_OUT"
+assert "rystic-compose-logs: passes" [ "$rc" = 0 ]
+assert "rystic-compose-logs: lists the services" grep -qx 'compose ps -a' "$WORK/rc/rystic-args"
+assert "rystic-compose-logs: writes their logs" grep -qF 'a service log line' "$WORK/state-rystic-compose-up-state/logs/compose.log"
+assert "rystic-compose-logs: under the run's project" grep -q 'project=rystic-42-test-1' "$WORK/rc/rystic-env"
+rm -f "$WORK/rc/"*
+SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down "$FC" "$RC_OUT" FAKE_RESULTS='{"schema":1}'
+assert "rystic-compose-down: passes" [ "$rc" = 0 ]
+assert "rystic-compose-down: runs rystic compose down, removing the run's volumes and built images" \
+  grep -qx 'compose down -v --remove-orphans --rmi local' "$WORK/rc/rystic-args"
+assert "rystic-compose-down: under the run's project" grep -q "^pwd=$WORK/app project=rystic-42-test-1 " "$WORK/rc/rystic-env"
+assert "rystic-compose-down: without the credential" grep -q 'license=unset token=unset' "$WORK/rc/rystic-env"
+assert "rystic-compose-down: the CLI wrote its results" [ -f "$WORK/app/.rystic/results.json" ]
+
+# An up the pin refuses fails with the CLI's own words, and down then has nothing to stop.
+mkdir -p "$WORK/app2" && touch "$WORK/app2/rystic.yaml"
+rm -f "$WORK/rc/"*
+expect_ok rystic-compose-refused-state "$T" INPUT_WORKING_DIRECTORY="$WORK/app2"
+STATE_OF=rystic-compose-refused-state SUB='up' run_case rystic-compose-refused "$T" "$FC" "$RC_OUT" FAKE_UP_EXIT=1
+assert "rystic-compose-refused: fails" [ "$rc" != 0 ]
+assert "rystic-compose-refused: says rystic compose up failed" grep -qF '::error title=rystic-action::rystic compose up exited 1' <<<"$out"
+assert "rystic-compose-refused: shows what the CLI said" grep -qF 'resend is detected but not in rystic.yaml' <<<"$out"
+rm -f "$WORK/rc/"*
+SUB='down' STATE_OF=rystic-compose-refused-state run_case rystic-compose-refused-down "$FC" "$RC_OUT"
+assert "rystic-compose-refused-down: passes" [ "$rc" = 0 ]
+assert "rystic-compose-refused-down: runs no rystic compose down with no overlay" [ ! -e "$WORK/rc/rystic-args" ]
+
+# --- the report: outcome, failing step and results ---------------------------------
+OK_STEPS=(OUTCOME_INSTALL=success OUTCOME_LOGIN=success OUTCOME_UP=success OUTCOME_START=success)
+CLI_RESULTS='{"schema":1,"simulators":[{"name":"pay","product":"stripe-twin","requests":12,"errors":1,"unmatched":2,"unsupported":[{"method":"POST","route":"/v1/terminal/readers","requests":2}]}],"gateway":{"tallied":true,"started_at":"2026-11-12T17:00:00Z","refused_hosts":[{"host":"api.resend.com","requests":3,"simulated_by":["resend-twin"],"add":["resend"]}],"truncated":false}}'
+# report_case NAME STATE RESULTS VAR=VALUE...: writes RESULTS (unless "-") as the
+# CLI's results file, dated $RESULTS_STAMP (default after the up), then runs
+# report in STATE.
+report_case() {
+  local name=$1 state=$2 results=$3
+  shift 3
+  rm -f "$WORK/app/.rystic/results.json" "$WORK/summary-$name" "$WORK/output-$name"
+  if [ "$results" != - ]; then
+    printf '%s' "$results" >"$WORK/app/.rystic/results.json"
+    touch -t "${RESULTS_STAMP:-203001010000}" "$WORK/app/.rystic/results.json"
+  fi
+  SUB='report' STATE_OF=$state run_case "$name" GITHUB_STEP_SUMMARY="$WORK/summary-$name" GITHUB_OUTPUT="$WORK/output-$name" "$@"
+}
+RESULTS_OUT=$WORK/state-rystic-compose-up-state/results.json
+
+report_case report-passed rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-passed: passes" [ "$rc" = 0 ]
+assert "report-passed: outcome passed" grep -qx 'outcome=passed' "$WORK/output-report-passed"
+assert "report-passed: no failing step" grep -qx 'failing-step=' "$WORK/output-report-passed"
+assert "report-passed: names the results file" grep -qxF "results=$RESULTS_OUT" "$WORK/output-report-passed"
+assert "report-passed: keeps the CLI's results and adds the outcome" \
+  jq -e '.schema == 1 and .outcome == "passed" and .failing_step == null and .simulators[0].name == "pay" and .gateway.refused_hosts[0].host == "api.resend.com"' "$RESULTS_OUT"
+assert "report-passed: writes the outcome into .rystic/results.json too" jq -e '.outcome == "passed" and .simulators[0].requests == 12' "$WORK/app/.rystic/results.json"
+assert "report-passed: the summary says it passed" grep -qF 'Rystic: passed' "$WORK/summary-report-passed"
+assert "report-passed: the summary has the simulator's counts" grep -qF '| pay | stripe-twin | 12 | 1 | 2 | 2 |' "$WORK/summary-report-passed"
+assert "report-passed: the summary names the unsupported call" grep -qF 'POST /v1/terminal/readers' "$WORK/summary-report-passed"
+assert "report-passed: the summary says how to add the refused host's simulator" grep -qF 'rystic compose add resend' "$WORK/summary-report-passed"
+
+# The step that failed is the first that did not succeed.
+for c in 'run:failure:failed:run' 'start:failure:failed:start' 'up:failure:failed:up' 'login:failure:failed:login' \
+  'install:failure:failed:install' 'run:cancelled:cancelled:run' 'up:cancelled:cancelled:up'; do
+  IFS=: read -r step result want_outcome want_step <<<"$c"
+  args=(OUTCOME_INSTALL=success OUTCOME_LOGIN=success OUTCOME_UP=success OUTCOME_START=success OUTCOME_RUN=success)
+  hit=0
+  for i in "${!args[@]}"; do
+    s=$(tr '[:upper:]' '[:lower:]' <<<"${args[$i]%%=*}")
+    s=${s#outcome_}
+    if [ "$s" = "$step" ]; then args[i]="${args[$i]%%=*}=$result" hit=1
+    elif [ "$hit" = 1 ]; then args[i]="${args[$i]%%=*}=skipped"; fi
+  done
+  report_case "report-$step-$result" rystic-compose-up-state "$CLI_RESULTS" "${args[@]}"
+  assert "report-$step-$result: passes" [ "$rc" = 0 ]
+  assert "report-$step-$result: outcome $want_outcome" grep -qx "outcome=$want_outcome" "$WORK/output-report-$step-$result"
+  assert "report-$step-$result: failing step $want_step" grep -qx "failing-step=$want_step" "$WORK/output-report-$step-$result"
+  assert "report-$step-$result: in the results" jq -e --arg o "$want_outcome" --arg s "$want_step" '.outcome == $o and .failing_step == $s' "$RESULTS_OUT"
+  assert "report-$step-$result: in the summary" grep -qF "Rystic: $want_outcome at $want_step" "$WORK/summary-report-$step-$result"
+done
+
+# A results file older than this run's up is an earlier run's: never this run's counts.
+RESULTS_STAMP=200001010000 report_case report-stale rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-stale: passes" [ "$rc" = 0 ]
+assert "report-stale: counts nothing" jq -e '.simulators == [] and .gateway.tallied == false and .outcome == "passed"' "$RESULTS_OUT"
+assert "report-stale: leaves the earlier run's file alone" jq -e 'has("outcome") | not' "$WORK/app/.rystic/results.json"
+assert "report-stale: the summary says no counts were written" grep -qF 'wrote no results for this run' "$WORK/summary-report-stale"
+report_case report-missing rystic-compose-up-state - "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-missing: passes" [ "$rc" = 0 ]
+assert "report-missing: counts nothing" jq -e '.simulators == [] and .gateway.tallied == false and .outcome == "failed" and .failing_step == "run"' "$RESULTS_OUT"
+assert "report-missing: writes no .rystic/results.json" [ ! -e "$WORK/app/.rystic/results.json" ]
+
+# A results file this action cannot read is reported and set aside, never a crash.
+for c in 'empty:' 'null:null' 'array:[]' 'string:"x"' 'not-json:{"schema":1' 'schema-2:{"schema":2,"simulators":[]}' \
+  'schema-string:{"schema":"1"}' 'no-schema:{"simulators":[]}' 'simulators-string:{"schema":1,"simulators":"x"}' \
+  'gateway-array:{"schema":1,"gateway":[]}' 'two-documents:{"schema":1} {"schema":1}' \
+  'tallied-no-simulators:{"schema":1,"gateway":{"tallied":true}}' \
+  'simulators-null:{"schema":1,"simulators":null,"gateway":{"tallied":true,"refused_hosts":[]}}' \
+  'hosts-object:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":{"k":{"host":"h"}}}}' \
+  'tallied-no-hosts:{"schema":1,"simulators":[],"gateway":{"tallied":true}}' \
+  'hosts-null:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":null}}' \
+  'hosts-false:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":false}}'; do
+  name=report-bad-${c%%:*}
+  report_case "$name" rystic-compose-up-state "${c#*:}" "${OK_STEPS[@]}" OUTCOME_RUN=success
+  assert "$name: passes" [ "$rc" = 0 ]
+  assert "$name: warns" grep -q '^::warning title=rystic-action::.*results.json' <<<"$out"
+  assert "$name: counts nothing" jq -e '.schema == 1 and .simulators == [] and .gateway.tallied == false and .outcome == "passed"' "$RESULTS_OUT"
+  assert "$name: leaves the CLI's file as it was" [ "$(cat "$WORK/app/.rystic/results.json")" = "${c#*:}" ]
+done
+# Sparse and odd entries still render: missing counts, nulls, deep nesting, and markup in a route.
+SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":"x`y","unsupported":[null,{"method":"GET","route":"/a|b`c\nd"}]},{"name":"p\\|q","product":"/a<!--b&"}],"gateway":{"tallied":true,"refused_hosts":[null,{"host":"h.example"},{"host":"g.example","add":[]},{"host":"c.example","add":["a&b`c"]},{"host":"two.example","add":["one","two"]}],"deep":[[[[[[[[[[{"x":1}]]]]]]]]]]},"extra":{"kept":true}}'
+report_case report-sparse rystic-compose-up-state "$SPARSE" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-sparse: passes" [ "$rc" = 0 ]
+assert "report-sparse: keeps every key it does not know" jq -e '.extra.kept == true and (.gateway.deep | type == "array")' "$RESULTS_OUT"
+assert "report-sparse: a missing count is 0" grep -qF '| pay |  | 0 | 0 | 0 | 0 |' "$WORK/summary-report-sparse"
+assert "report-sparse: a table cell holds no bare |" grep -qF '| a\|b |' "$WORK/summary-report-sparse"
+assert "report-sparse: a route on one line, without backticks" grep -qF 'GET /a\|bc d' "$WORK/summary-report-sparse"
+assert "report-sparse: a product without backticks" grep -qF '| xy |' "$WORK/summary-report-sparse"
+assert "report-sparse: a refused host with no simulator" grep -qF 'h.example' "$WORK/summary-report-sparse"
+assert "report-sparse: a backslash before | cannot end the cell" grep -qF '| p\\\|q |' "$WORK/summary-report-sparse"
+assert "report-sparse: HTML is escaped" grep -qF '| /a&lt;!--b&amp; |' "$WORK/summary-report-sparse"
+assert "report-sparse: a code span holds its text as is, without backticks" grep -qF '`rystic compose add a&bc`' "$WORK/summary-report-sparse"
+assert "report-sparse: two simulators for one host are alternatives" grep -qF '`rystic compose add one` or `rystic compose add two`' "$WORK/summary-report-sparse"
+# The CLI's own file when the gateway kept no count says so, unlike a file mode's.
+report_case report-no-count rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]}}' "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-no-count: passes" [ "$rc" = 0 ]
+assert "report-no-count: says the gateway kept no count" grep -qF 'The gateway kept no count of this run' "$WORK/summary-report-no-count"
+assert "report-no-count: writes the outcome into .rystic/results.json" jq -e '.outcome == "passed" and .gateway.tallied == false' "$WORK/app/.rystic/results.json"
+
+# The file modes have no CLI results: the report still writes the outcome.
+expect_ok report-stack-state "$L" "$STACK"
+SUB='report' STATE_OF=report-stack-state run_case report-stack GITHUB_OUTPUT="$WORK/output-report-stack" "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-stack: passes" [ "$rc" = 0 ]
+assert "report-stack: outcome failed at run" jq -e '.schema == 1 and .simulators == [] and .gateway.tallied == false and .outcome == "failed" and .failing_step == "run"' \
+  "$WORK/state-report-stack-state/results.json"
+assert "report-stack: no summary without GITHUB_STEP_SUMMARY, and no error" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
 
 # --- the app's wait ---------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
