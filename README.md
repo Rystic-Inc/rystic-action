@@ -44,7 +44,7 @@ The job fails when the test command fails.
    Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
-7. Always: writes the logs, stops your app, tears the stack down, writes [the results](#the-results) and uploads the logs and results as an artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
+7. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, writes [the results](#the-results) and uploads the artifact again with them, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
 
 ## The credential
 

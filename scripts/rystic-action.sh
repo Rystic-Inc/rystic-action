@@ -477,8 +477,9 @@ cmd_report() {
     cli=$(dirname "$(state_get file)")/.rystic/results.json
     if [ -f "$cli" ] && [ -f "$STATE/up-started" ] && [ "$cli" -nt "$STATE/up-started" ]; then
       if results=$(jq -ce -s 'if length == 1 and (.[0] | type == "object") and .[0].schema == 1
-          and ((.[0].simulators // []) | type == "array") and ((.[0].gateway // {}) | type == "object")
-          then .[0] | .simulators //= [] | .gateway //= {tallied: false} else error("not a results file") end' "$cli" 2>/dev/null); then
+          and (.[0].simulators | type == "array") and (.[0].gateway | type == "object")
+          and ((.[0].gateway.refused_hosts // []) | type == "array")
+          then .[0] else error("not a results file") end' "$cli" 2>/dev/null); then
         fresh=1
       else
         results=''
@@ -504,22 +505,27 @@ cmd_report() {
 
 # report_summary OUTCOME FAILING MODE FRESH: the job summary's Markdown for the
 # results on stdin. A name or route loses its backticks and line breaks, and
-# escapes |, so it stays in its table cell or line.
+# escapes \, |, & and <, so it stays in its table cell or line as text.
 report_summary() {
+  local results
+  results=$(cat)
   echo "### Rystic: $1${2:+ at $2}"
   echo
   if [ "$3" = rystic-compose ] && [ -z "$4" ]; then
     echo "rystic compose wrote no results for this run, so the simulators' counts are left out."
     echo
+  elif [ "$3" = rystic-compose ] && ! jq -e '.gateway.tallied == true' >/dev/null <<<"$results"; then
+    echo "The gateway kept no count of this run's calls, so the simulators' counts are left out."
+    echo
   fi
   jq -r '
-    def clean: tostring | gsub("[`\r]"; "") | gsub("\n"; " ") | gsub("\\|"; "\\|");
+    def clean: tostring | gsub("[`\r]"; "") | gsub("\n"; " ") | gsub("\\\\"; "\\\\")
+      | gsub("\\|"; "\\|") | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
     def n: if type == "number" then . else 0 end;
     def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
     [.simulators[]? | objects] as $s
     | [.gateway.refused_hosts[]? | objects] as $h
-    | if .gateway.tallied != true then
-        (if $s == [] and $h == [] then empty else "The gateway kept no count of this run'"'"'s calls." end)
+    | if .gateway.tallied != true then empty
       else
         "| Simulator | Product | Calls | Server errors | No operation matched | Unsupported calls |",
         "|---|---|---:|---:|---:|---:|",
@@ -532,7 +538,7 @@ report_summary() {
             + (if (.add | type) == "array" and (.add | length) > 0
                then ": add its simulator with `rystic compose add \([.add[] | clean] | join(" "))`" else "" end)) end),
         (if .gateway.truncated == true then "", "The count reached its limits, so it is incomplete." else empty end)
-      end'
+      end' <<<"$results"
   echo
   echo "The full results are results.json in the logs artifact."
 }
