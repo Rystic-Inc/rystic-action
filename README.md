@@ -70,7 +70,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
-| `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set must be unique in the run. |
+| `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
 `start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack. With `rystic compose`, they get `COMPOSE_PROJECT_NAME`, so `rystic compose exec` and `rystic compose reset` reach the stack.
 

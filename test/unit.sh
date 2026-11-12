@@ -198,6 +198,11 @@ assert "logs-name-default: two uses in one run get two names" [ "$(cat "$WORK/ou
 expect_ok logs-name-given "$L" "$STACK" INPUT_LOGS_NAME=mine
 SUB='logs' STATE_OF=logs-name-given run_case logs-name-given-out GITHUB_OUTPUT="$WORK/out-c"
 assert "logs-name-given: is the name" grep -qx 'name=mine' "$WORK/out-c"
+# The name is out before anything that can fail, so the uploads never fall back to one name.
+expect_ok logs-name-first-state "$L" "$STACK"
+rm -rf "$WORK/state-logs-name-first-state/logs" && : >"$WORK/state-logs-name-first-state/logs"
+SUB='logs' STATE_OF=logs-name-first-state run_case logs-name-first GITHUB_OUTPUT="$WORK/out-d" GITHUB_JOB=test
+assert "logs-name-first: names the artifact though the logs could not be written" grep -q '^name=rystic-logs-test-' "$WORK/out-d"
 
 # --- the registry login, with a docker that records what it is given -------------------
 mkdir -p "$WORK/fakebin" "$WORK/runner-docker"
@@ -402,7 +407,7 @@ for c in 'empty:' 'null:null' 'array:[]' 'string:"x"' 'not-json:{"schema":1' 'sc
   assert "$name: leaves the CLI's file as it was" [ "$(cat "$WORK/app/.rystic/results.json")" = "${c#*:}" ]
 done
 # Sparse and odd entries still render: missing counts, nulls, deep nesting, and markup in a route.
-SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":"x`y","unsupported":[null,{"method":"GET","route":"/a|b`c\nd"}]},{"name":"p\\|q","product":"/a<!--b&"}],"gateway":{"tallied":true,"refused_hosts":[null,{"host":"h.example"},{"host":"g.example","add":[]},{"host":"c.example","add":["a&b`c"]}],"deep":[[[[[[[[[[{"x":1}]]]]]]]]]]},"extra":{"kept":true}}'
+SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":"x`y","unsupported":[null,{"method":"GET","route":"/a|b`c\nd"}]},{"name":"p\\|q","product":"/a<!--b&"}],"gateway":{"tallied":true,"refused_hosts":[null,{"host":"h.example"},{"host":"g.example","add":[]},{"host":"c.example","add":["a&b`c"]},{"host":"two.example","add":["one","two"]}],"deep":[[[[[[[[[[{"x":1}]]]]]]]]]]},"extra":{"kept":true}}'
 report_case report-sparse rystic-compose-up-state "$SPARSE" "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-sparse: passes" [ "$rc" = 0 ]
 assert "report-sparse: keeps every key it does not know" jq -e '.extra.kept == true and (.gateway.deep | type == "array")' "$RESULTS_OUT"
@@ -414,6 +419,7 @@ assert "report-sparse: a refused host with no simulator" grep -qF 'h.example' "$
 assert "report-sparse: a backslash before | cannot end the cell" grep -qF '| p\\\|q |' "$WORK/summary-report-sparse"
 assert "report-sparse: HTML is escaped" grep -qF '| /a&lt;!--b&amp; |' "$WORK/summary-report-sparse"
 assert "report-sparse: a code span holds its text as is, without backticks" grep -qF '`rystic compose add a&bc`' "$WORK/summary-report-sparse"
+assert "report-sparse: two simulators for one host are alternatives" grep -qF '`rystic compose add one` or `rystic compose add two`' "$WORK/summary-report-sparse"
 # The CLI's own file when the gateway kept no count says so, unlike a file mode's.
 report_case report-no-count rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]}}' "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-no-count: passes" [ "$rc" = 0 ]

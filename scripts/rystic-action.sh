@@ -400,6 +400,12 @@ cmd_wait() {
 }
 
 cmd_logs() {
+  # Two uses in one run, a matrix's legs among them, need two artifact names;
+  # the name goes out first, so a failure below never leaves the default.
+  local name
+  name=$(input LOGS_NAME)
+  [ -n "$name" ] || name=rystic-logs-${GITHUB_JOB:-job}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  [ -z "${GITHUB_OUTPUT:-}" ] || echo "name=$name" >>"$GITHUB_OUTPUT"
   # Compose reads the file's credential variable; empty keeps it from warning.
   export RYSTIC_LICENSE=${RYSTIC_LICENSE-} RYSTIC_TOKEN=${RYSTIC_TOKEN-}
   mkdir -p "$LOGS"
@@ -423,11 +429,6 @@ cmd_logs() {
     done) || true
   fi
   note "logs: $(cd "$LOGS" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')"
-  # Two uses in one run, a matrix's legs among them, need two artifact names.
-  local name
-  name=$(input LOGS_NAME)
-  [ -n "$name" ] || name=rystic-logs-${GITHUB_JOB:-job}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-  [ -z "${GITHUB_OUTPUT:-}" ] || echo "name=$name" >>"$GITHUB_OUTPUT"
 }
 
 cmd_down() {
@@ -538,7 +539,7 @@ report_summary() {
         (if $h == [] then empty else "", "Hosts the gateway refused:", "",
           ($h[] | "- \(.host // "" | clean) (\(.requests | calls))"
             + (if (.add | type) == "array" and (.add | length) > 0
-               then ": add its simulator with `rystic compose add \([.add[] | code] | join(" "))`" else "" end)) end),
+               then ": add its simulator with " + ([.add[] | "`rystic compose add \(code)`"] | join(" or ")) else "" end)) end),
         (if .gateway.truncated == true then "", "The count reached its limits, so it is incomplete." else empty end)
       end' <<<"$results"
   echo
