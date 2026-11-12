@@ -44,7 +44,7 @@ The job fails when the test command fails.
    Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
-7. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, writes [the results](#the-results) and uploads the artifact again with them, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
+7. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
 
 ## The credential
 
@@ -70,7 +70,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
-| `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact. The default is new each time, so a matrix's legs never collide; a name you set must be unique in the run. |
+| `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set must be unique in the run. |
 
 `start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack. With `rystic compose`, they get `COMPOSE_PROJECT_NAME`, so `rystic compose exec` and `rystic compose reset` reach the stack.
 
@@ -80,13 +80,13 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 |---|---|
 | `outcome` | `passed`, `failed` or `cancelled`. Empty when the action refused its inputs. |
 | `failing-step` | The first step that did not succeed: `install`, `login`, `up` (the stack), `start` (your app) or `run` (your tests). Empty when the run passed. |
-| `results` | The path of the run's `results.json`. |
+| `results` | The path of the run's `results.json` on the runner. |
 
 The action fails when the tests fail, so a later step that reads these needs `if: always()`. A later use of the action in the same job replaces `results.json`; copy it first to keep it.
 
 ## The results
 
-After teardown the action writes `results.json`, uploads it in the logs artifact and adds a summary to the job's page:
+After teardown the action writes `results.json`, uploads it as the artifact `<logs name>-results` (such as `rystic-logs-test-1a2b3c4d-results`), kept 7 days, and adds a summary to the job's page:
 
 ```json
 {
@@ -126,7 +126,8 @@ With `rystic compose`, your Compose services reach the vendors' hosts through th
 - `rystic/*.log`: each simulator's log, and `rystic/gateway/*.log` for the gateway's, with a stack file.
 - `rystic-ps.txt`: the simulators that were running, with a stack file.
 - `compose.log`: `docker compose ps` and every service's log, with a Compose file or `rystic compose`.
-- `results.json`: [the results](#the-results).
+
+[The results](#the-results) are an artifact of their own, `<logs name>-results`, uploaded after the teardown.
 
 The logs may name your license's holder and expiry date, never the license or the key. On a public repository, anyone who can see the run can download them.
 

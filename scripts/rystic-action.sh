@@ -463,9 +463,10 @@ cmd_down() {
 # cmd_report: the outcome (passed, failed or cancelled) and the first step of
 # install, login, up, start and run that did not succeed, from OUTCOME_<STEP>.
 # It adds both to the results rystic compose wrote in this run, or to empty
-# ones, and writes them to the logs, the step outputs and the job summary.
+# ones, and writes them to $STATE/results.json, the step outputs and the job
+# summary.
 cmd_report() {
-  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$LOGS/results.json
+  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$STATE/results.json
   for pair in "install:${OUTCOME_INSTALL:-}" "login:${OUTCOME_LOGIN:-}" "up:${OUTCOME_UP:-}" "start:${OUTCOME_START:-}" "run:${OUTCOME_RUN:-}"; do
     [ "${pair#*:}" != success ] || continue
     failing=${pair%%:*}
@@ -478,7 +479,7 @@ cmd_report() {
     if [ -f "$cli" ] && [ -f "$STATE/up-started" ] && [ "$cli" -nt "$STATE/up-started" ]; then
       if results=$(jq -ce -s 'if length == 1 and (.[0] | type == "object") and .[0].schema == 1
           and (.[0].simulators | type == "array") and (.[0].gateway | type == "object")
-          and ((.[0].gateway.refused_hosts // []) | type == "array")
+          and (.[0].gateway.refused_hosts | type == "array")
           then .[0] else error("not a results file") end' "$cli" 2>/dev/null); then
         fresh=1
       else
@@ -488,7 +489,6 @@ cmd_report() {
     fi
   fi
   results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
-  mkdir -p "$LOGS"
   jq --arg o "$outcome" --arg s "$failing" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}' <<<"$results" >"$out"
   # Each teardown replaces the file whole, so the outcome joins this run's counts only.
   if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
@@ -505,7 +505,8 @@ cmd_report() {
 
 # report_summary OUTCOME FAILING MODE FRESH: the job summary's Markdown for the
 # results on stdin. A name or route loses its backticks and line breaks, and
-# escapes \, |, & and <, so it stays in its table cell or line as text.
+# escapes \, |, & and <, so it stays in its table cell or line as text; in a
+# code span, which shows its text as is, it only loses backticks and breaks.
 report_summary() {
   local results
   results=$(cat)
@@ -521,6 +522,7 @@ report_summary() {
   jq -r '
     def clean: tostring | gsub("[`\r]"; "") | gsub("\n"; " ") | gsub("\\\\"; "\\\\")
       | gsub("\\|"; "\\|") | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+    def code: tostring | gsub("[`\r\n]"; "");
     def n: if type == "number" then . else 0 end;
     def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
     [.simulators[]? | objects] as $s
@@ -536,11 +538,11 @@ report_summary() {
         (if $h == [] then empty else "", "Hosts the gateway refused:", "",
           ($h[] | "- \(.host // "" | clean) (\(.requests | calls))"
             + (if (.add | type) == "array" and (.add | length) > 0
-               then ": add its simulator with `rystic compose add \([.add[] | clean] | join(" "))`" else "" end)) end),
+               then ": add its simulator with `rystic compose add \([.add[] | code] | join(" "))`" else "" end)) end),
         (if .gateway.truncated == true then "", "The count reached its limits, so it is incomplete." else empty end)
       end' <<<"$results"
   echo
-  echo "The full results are results.json in the logs artifact."
+  echo "The full results are results.json in the run's results artifact."
 }
 
 docker_host

@@ -338,7 +338,7 @@ report_case() {
   fi
   SUB='report' STATE_OF=$state run_case "$name" GITHUB_STEP_SUMMARY="$WORK/summary-$name" GITHUB_OUTPUT="$WORK/output-$name" "$@"
 }
-RESULTS_OUT=$WORK/state-rystic-compose-up-state/logs/results.json
+RESULTS_OUT=$WORK/state-rystic-compose-up-state/results.json
 
 report_case report-passed rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-passed: passes" [ "$rc" = 0 ]
@@ -390,7 +390,10 @@ for c in 'empty:' 'null:null' 'array:[]' 'string:"x"' 'not-json:{"schema":1' 'sc
   'gateway-array:{"schema":1,"gateway":[]}' 'two-documents:{"schema":1} {"schema":1}' \
   'tallied-no-simulators:{"schema":1,"gateway":{"tallied":true}}' \
   'simulators-null:{"schema":1,"simulators":null,"gateway":{"tallied":true,"refused_hosts":[]}}' \
-  'hosts-object:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":{"k":{"host":"h"}}}}'; do
+  'hosts-object:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":{"k":{"host":"h"}}}}' \
+  'tallied-no-hosts:{"schema":1,"simulators":[],"gateway":{"tallied":true}}' \
+  'hosts-null:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":null}}' \
+  'hosts-false:{"schema":1,"simulators":[],"gateway":{"tallied":true,"refused_hosts":false}}'; do
   name=report-bad-${c%%:*}
   report_case "$name" rystic-compose-up-state "${c#*:}" "${OK_STEPS[@]}" OUTCOME_RUN=success
   assert "$name: passes" [ "$rc" = 0 ]
@@ -399,7 +402,7 @@ for c in 'empty:' 'null:null' 'array:[]' 'string:"x"' 'not-json:{"schema":1' 'sc
   assert "$name: leaves the CLI's file as it was" [ "$(cat "$WORK/app/.rystic/results.json")" = "${c#*:}" ]
 done
 # Sparse and odd entries still render: missing counts, nulls, deep nesting, and markup in a route.
-SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":"x`y","unsupported":[null,{"method":"GET","route":"/a|b`c\nd"}]},{"name":"p\\|q","product":"/a<!--b&"}],"gateway":{"tallied":true,"refused_hosts":[null,{"host":"h.example"},{"host":"g.example","add":[]}],"deep":[[[[[[[[[[{"x":1}]]]]]]]]]]},"extra":{"kept":true}}'
+SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":"x`y","unsupported":[null,{"method":"GET","route":"/a|b`c\nd"}]},{"name":"p\\|q","product":"/a<!--b&"}],"gateway":{"tallied":true,"refused_hosts":[null,{"host":"h.example"},{"host":"g.example","add":[]},{"host":"c.example","add":["a&b`c"]}],"deep":[[[[[[[[[[{"x":1}]]]]]]]]]]},"extra":{"kept":true}}'
 report_case report-sparse rystic-compose-up-state "$SPARSE" "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-sparse: passes" [ "$rc" = 0 ]
 assert "report-sparse: keeps every key it does not know" jq -e '.extra.kept == true and (.gateway.deep | type == "array")' "$RESULTS_OUT"
@@ -410,6 +413,7 @@ assert "report-sparse: a product without backticks" grep -qF '| xy |' "$WORK/sum
 assert "report-sparse: a refused host with no simulator" grep -qF 'h.example' "$WORK/summary-report-sparse"
 assert "report-sparse: a backslash before | cannot end the cell" grep -qF '| p\\\|q |' "$WORK/summary-report-sparse"
 assert "report-sparse: HTML is escaped" grep -qF '| /a&lt;!--b&amp; |' "$WORK/summary-report-sparse"
+assert "report-sparse: a code span holds its text as is, without backticks" grep -qF '`rystic compose add a&bc`' "$WORK/summary-report-sparse"
 # The CLI's own file when the gateway kept no count says so, unlike a file mode's.
 report_case report-no-count rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]}}' "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-no-count: passes" [ "$rc" = 0 ]
@@ -421,7 +425,7 @@ expect_ok report-stack-state "$L" "$STACK"
 SUB='report' STATE_OF=report-stack-state run_case report-stack GITHUB_OUTPUT="$WORK/output-report-stack" "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "report-stack: passes" [ "$rc" = 0 ]
 assert "report-stack: outcome failed at run" jq -e '.schema == 1 and .simulators == [] and .gateway.tallied == false and .outcome == "failed" and .failing_step == "run"' \
-  "$WORK/state-report-stack-state/logs/results.json"
+  "$WORK/state-report-stack-state/results.json"
 assert "report-stack: no summary without GITHUB_STEP_SUMMARY, and no error" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
 
 # --- the app's wait ---------------------------------------------------------------

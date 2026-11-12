@@ -62,13 +62,14 @@ outputs:
     description: The first step that did not succeed (install, login, up, start or run), or empty when the run passed.
     value: ${{ steps.report.outputs.failing-step }}
   results:
-    description: The path of the run's results.json, also in the logs artifact.
+    description: The path of the run's results.json, also uploaded as the artifact <logs name>-results.
     value: ${{ steps.report.outputs.results }}
 
 # check saves the inputs for the later steps, and only login and up get the
-# license or token. The logs, their upload, the teardown and the report run
-# once check passed, whatever failed or was cancelled after it. The logs go up
-# before the teardown, in case it hangs, and again with the results after it.
+# license or token. The logs, their upload, the teardown, the report and its
+# upload run once check passed, whatever failed or was cancelled after it. The
+# logs go up before the teardown, in case it hangs; the results, which
+# rystic compose down writes, go up after it as an artifact of their own.
 runs:
   using: composite
   steps:
@@ -139,9 +140,8 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: ${{ steps.logs.outputs.name || format('rystic-logs-{0}', github.job) }}
-        path: ${{ runner.temp }}/rystic-action/logs
+        name: ${{ format('{0}-results', steps.logs.outputs.name || format('rystic-logs-{0}', github.job)) }}
+        path: ${{ runner.temp }}/rystic-action/results.json
         if-no-files-found: ignore
         retention-days: 7
-        overwrite: true
 
