@@ -644,19 +644,20 @@ cmd_post() {
 
 # post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
 # without results.json when DROP is true. The log loses each value, and each
-# trimmed line of one, of 8 or more characters held by an environment
-# variable whose name says it is secret, longest first, since the App's copy
-# is not masked as the job's log is. When CUT, the window's first characters
-# go too, as many as the longest secret, then it keeps its last POST_LOG_BYTES
-# characters.
+# non-blank line of one, as is and trimmed, of 8 or more characters held by
+# an environment variable whose name says it is secret, longest first, since
+# the App's copy is not masked as the job's log is. When CUT, the window's
+# first characters go too, as many as the longest secret and the 3 a split
+# character can add, then it keeps its last POST_LOG_BYTES characters.
 post_payload() {
   jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
     --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" '
     [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
-      | .value | (., (split("\n")[] | sub("^\\s+"; "") | sub("\\s+$"; ""))) | select(length >= 8)]
+      | .value | (., (split("\n")[] | (sub("^\\s+"; "") | sub("\\s+$"; "")) as $t | if $t == "" then empty else ., $t end))
+      | select(length >= 8)]
       | unique | sort_by(-length) as $secrets
     | (reduce $secrets[] as $s ($log; split($s) | join("***")))
-    | (if $cut then .[($secrets[0] // "" | length):] else . end) as $clean
+    | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
     | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
        log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
        results: (if $drop then null else $r[0] end)}'

@@ -584,6 +584,10 @@ assert "post-redacts-window: nothing of a secret the window cut" jq -e '.log_tai
 printf 'a        b\n' | test_log
 post_case post-redacts-blank 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_CREDENTIALS=$'{\n        \n"k":"v"}'
 assert "post-redacts-blank: blanks survive" jq -e '.log_tail == "a        b\n"' "$WORK/shipyard-body"
+# An indented secret line goes as printed, though it is short once trimmed.
+printf 'got     pass12\n' | test_log
+post_case post-redacts-indented 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'first-line-long\n    pass12'
+assert "post-redacts-indented: redacted with its indent" jq -e '.log_tail == "got ***\n"' "$WORK/shipyard-body"
 test_log <"$WORK/post-test.log"
 
 # Only the end of a long test log goes, and a results file too large to send is left out.
