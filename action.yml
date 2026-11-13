@@ -53,6 +53,10 @@ inputs:
     description: The name of the logs artifact. Defaults to rystic-logs-<job>-<random>, a new name each time.
     required: false
     default: ''
+  post-results:
+    description: 'Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a check and a pull request comment. Needs the App installed and `permissions: id-token: write`.'
+    required: false
+    default: 'false'
 
 outputs:
   outcome:
@@ -66,10 +70,11 @@ outputs:
     value: ${{ steps.report.outputs.results }}
 
 # check saves the inputs for the later steps, and only login and up get the
-# license or token. The logs, their upload, the teardown, the report and its
-# upload run once check passed, whatever failed or was cancelled after it. The
-# logs go up before the teardown, in case it hangs; the results, which
-# rystic compose down writes, go up after it as an artifact of their own.
+# license or token. The logs, their upload, the teardown, the report, its
+# upload and the post run once check passed, whatever failed or was cancelled
+# after it. The logs go up before the teardown, in case it hangs; the results,
+# which rystic compose down writes, go up after it as an artifact of their own,
+# and with post-results to the Shipyard GitHub App.
 runs:
   using: composite
   steps:
@@ -89,6 +94,7 @@ runs:
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
+        INPUT_POST_RESULTS: ${{ inputs.post-results }}
     - id: install
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
@@ -144,4 +150,8 @@ runs:
         path: ${{ runner.temp }}/rystic-action/results.json
         if-no-files-found: ignore
         retention-days: 7
-
+    # A failed post is a warning in the log, never a failed test run.
+    - if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true'
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" post'

@@ -459,6 +459,101 @@ SUB='down' STATE_OF=app-backgrounds-itself run_case app-backgrounds-itself-down
 sleep 1
 assert "app-backgrounds-itself: down stops it" bash -c "! curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:$LATE/"
 
+# --- posting the results to the Shipyard GitHub App ------------------------------------
+expect_fail post-results-not-boolean 'post-results must be true or false, not yes' "$L" "$STACK" INPUT_POST_RESULTS=yes
+expect_ok post-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='printf "line %s\n" $(seq 1 5); echo to-stderr >&2; exit 5'
+SUB='test' STATE_OF=post-check run_case post-test INPUT_RUN=
+assert "post-test: the test's exit status is kept" [ "$rc" = 5 ]
+assert "post-test: its output still reaches the log" grep -qx 'line 5' <<<"$out"
+assert "post-test: and is saved, stderr too" grep -qx 'to-stderr' "$WORK/state-post-check/test.log"
+SUB='report' STATE_OF=post-check run_case post-report "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "post-report: passes" [ "$rc" = 0 ]
+# Without post-results, the test's output is not saved.
+expect_ok post-off-check "$L" "$STACK"
+SUB='test' STATE_OF=post-off-check run_case post-off-test INPUT_RUN=
+assert "post-off-test: saves no test output" [ ! -e "$WORK/state-post-off-check/test.log" ]
+
+# A fake GitHub OIDC endpoint and Shipyard: each records what it was sent,
+# and Shipyard answers $WORK/shipyard-status with $WORK/shipyard-answer.
+cat >"$WORK/fake-shipyard.py" <<'PY'
+import json, sys, http.server, socketserver, urllib.parse
+work = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        with open(work + "/oidc-request", "w") as f:
+            f.write(self.headers.get("Authorization", "") + "\n" + u.query + "\n")
+        body = json.dumps({"value": "oidc-header.oidc-claims.oidc-signature"}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(n)
+        with open(work + "/shipyard-body", "wb") as f: f.write(data)
+        with open(work + "/shipyard-auth", "w") as f: f.write(self.headers.get("Authorization", ""))
+        status = int(open(work + "/shipyard-status").read())
+        body = open(work + "/shipyard-answer", "rb").read()
+        self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+SHIPYARD_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+python3 "$WORK/fake-shipyard.py" "$SHIPYARD_PORT" "$WORK" >/dev/null 2>&1 &
+SHIPYARD_PID=$!
+trap 'rm -rf "$WORK"; [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null; [ -z "${SHIPYARD_PID:-}" ] || kill "$SHIPYARD_PID" 2>/dev/null' EXIT
+for _ in $(seq 50); do curl -fsS -o /dev/null "http://127.0.0.1:$SHIPYARD_PORT/up" 2>/dev/null && break; sleep 0.1; done
+OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$SHIPYARD_PORT/token?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token-1234
+  RYSTIC_RESULTS_URL="http://127.0.0.1:$SHIPYARD_PORT/v1/results")
+post_case() {
+  local name=$1 status=$2 answer=$3
+  shift 3
+  printf '%s' "$status" >"$WORK/shipyard-status"
+  printf '%s' "$answer" >"$WORK/shipyard-answer"
+  rm -f "$WORK/shipyard-body" "$WORK/shipyard-auth" "$WORK/oidc-request"
+  SUB='post' STATE_OF=post-check run_case "$name" "$@"
+}
+
+post_case post-ok 200 '{"check_run_url":"https://github.com/acme/web/runs/9","comment_url":null}' "${OIDC[@]}"
+assert "post-ok: passes" [ "$rc" = 0 ]
+assert "post-ok: asks GitHub for a token with the request token" grep -qx 'bearer request-token-1234' "$WORK/oidc-request"
+assert "post-ok: for Shipyard's audience" grep -qiF 'api-version=2.0&audience=https%3A%2F%2Fapp.rystic.ai' "$WORK/oidc-request"
+assert "post-ok: sends the OIDC token to Shipyard" [ "$(cat "$WORK/shipyard-auth")" = 'Bearer oidc-header.oidc-claims.oidc-signature' ]
+assert "post-ok: sends the outcome, step, command, results and log" jq -e '.outcome == "failed" and .failing_step == "run"
+  and (.command | startswith("printf")) and .results.outcome == "failed" and (.log_tail | contains("line 5"))
+  and (.duration_seconds | type == "number" and . >= 0)' "$WORK/shipyard-body"
+assert "post-ok: names the check" grep -qF 'https://github.com/acme/web/runs/9' <<<"$out"
+assert "post-ok: masks the OIDC token" grep -qx '::add-mask::oidc-header.oidc-claims.oidc-signature' <<<"$out"
+never_echoes "post-ok: OIDC token" 'oidc-header.oidc-claims.oidc-signature'
+never_echoes "post-ok: request token" 'request-token-1234'
+assert "post-ok: leaves no payload behind" [ ! -e "$WORK/state-post-check/post.json" ]
+
+post_case post-refused 403 '{"error":"Shipyard is not installed on acme/web"}' "${OIDC[@]}"
+assert "post-refused: never fails the run" [ "$rc" = 0 ]
+assert "post-refused: warns with Shipyard's reason" grep -qF '::warning title=rystic-action::Shipyard did not take the results (HTTP 403): Shipyard is not installed on acme/web' <<<"$out"
+
+post_case post-no-permission 200 '{}'
+assert "post-no-permission: never fails the run" [ "$rc" = 0 ]
+assert "post-no-permission: says what to add" grep -qF 'id-token: write' <<<"$out"
+assert "post-no-permission: sends nothing" [ ! -e "$WORK/shipyard-body" ]
+
+post_case post-unreachable 200 '{}' "${OIDC[@]}" RYSTIC_RESULTS_URL="http://127.0.0.1:$CLOSED/v1/results"
+assert "post-unreachable: never fails the run" [ "$rc" = 0 ]
+assert "post-unreachable: warns" grep -qF '::warning title=rystic-action::Shipyard did not take the results' <<<"$out"
+
+# Only the end of a long test log goes, and a results file too large to send is left out.
+seq 1 200000 >"$WORK/state-post-check/test.log"
+cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
+jq --arg pad "$(head -c 900000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+post_case post-bounded 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-bounded: passes" [ "$rc" = 0 ]
+assert "post-bounded: sends at most 64 KiB of log, its end" jq -e '(.log_tail | length) <= 65536 and (.log_tail | endswith("200000\n"))' "$WORK/shipyard-body"
+assert "post-bounded: leaves the large results out but keeps the verdict" jq -e '.results == null and .outcome == "failed" and .failing_step == "run"' "$WORK/shipyard-body"
+assert "post-bounded: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
+cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
+
+SUB='post' STATE_OF=post-off-check run_case post-off "${OIDC[@]}"
+assert "post-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"
 SUB='test' run_case run-fails INPUT_RUN='echo failing; exit 3'

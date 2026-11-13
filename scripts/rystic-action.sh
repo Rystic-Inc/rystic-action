@@ -16,6 +16,9 @@
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
 #             the steps' outcomes and the results rystic compose wrote
+#   post      with post-results, sends them, the end of the test's output and
+#             the run's length to the Shipyard GitHub App over the job's OIDC
+#             token; a failure is a warning, never a failed run
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
@@ -32,7 +35,14 @@ export DOCKER_CONFIG=$STATE/docker-config
 export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME'
+# Where post sends the results, and the audience of the token it sends.
+RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
+RESULTS_AUDIENCE=https://app.rystic.ai
+# The most of the test's output and of results.json that post sends, so the
+# upload stays under the App's 1 MiB.
+POST_LOG_BYTES=65536
+POST_RESULTS_BYTES=786432
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS'
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
 
@@ -164,6 +174,10 @@ cmd_check_inputs() {
   if [ "$INPUT_STRICT" = true ] && [ "$mode" = rystic-compose ]; then
     die "strict applies to a stack-file. With rystic compose, rystic.yaml holds the policy: set gateway: {strict: true} there."
   fi
+  case ${INPUT_POST_RESULTS:=false} in
+    true | false) ;;
+    *) die "post-results must be true or false, not $INPUT_POST_RESULTS" ;;
+  esac
   case ${INPUT_WAIT_FOR:-} in
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
@@ -183,6 +197,7 @@ cmd_check_inputs() {
   local name
   for name in $SAVED_INPUTS; do state_set "INPUT_$name" "$(eval "printf '%s' \"\${INPUT_$name:-}\"")"; done
   state_set workdir "$(pwd)"
+  state_set started "$(date +%s)"
   state_set mode "$mode"
   state_set credential "$1"
   state_set file "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
@@ -546,10 +561,64 @@ report_summary() {
   echo "The full results are results.json in the run's results artifact."
 }
 
+# cmd_test: runs the run command. With post-results, its output, stderr
+# too, is also kept for post; the pipe's status is the command's.
+cmd_test() {
+  if [ "$(input POST_RESULTS)" = true ]; then
+    (as_user "$(input RUN)") 2>&1 | tee "$STATE/test.log"
+    return
+  fi
+  as_user "$(input RUN)"
+}
+
+# cmd_post: with post-results, sends the outcome and failing step report
+# wrote, the end of the test's output, the run's length, the run command and
+# results.json to the Shipyard GitHub App, which posts a check and a pull
+# request comment. It authenticates with the job's GitHub OIDC token, which it
+# masks, so the workflow holds no secret. Every failure is a warning.
+cmd_post() {
+  [ "$(input POST_RESULTS)" = true ] || return 0
+  local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
+  local tok status started duration=null big=false
+  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+    echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
+    return 0
+  fi
+  if ! jq -e 'type == "object"' "$results" >/dev/null 2>&1; then
+    echo "::warning title=rystic-action::there is no results.json to post"
+    return 0
+  fi
+  # The tokens go to curl on stdin, never in its arguments.
+  tok=$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+    curl -fsS --max-time 30 --retry 2 --config - --get --data-urlencode "audience=$RESULTS_AUDIENCE" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+    jq -r '.value // empty' 2>/dev/null) || tok=''
+  if [ -z "$tok" ]; then
+    echo "::warning title=rystic-action::GitHub gave no OIDC token, so the results were not posted"
+    return 0
+  fi
+  echo "::add-mask::$tok"
+  started=$(state_get started)
+  [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
+  [ "$(wc -c <"$results")" -le "$POST_RESULTS_BYTES" ] || big=true
+  { tail -c "$POST_LOG_BYTES" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
+  jq -n --slurpfile r "$results" --rawfile log "$STATE/test-tail.log" --arg cmd "$(input RUN)" \
+    --argjson duration "$duration" --argjson big "$big" \
+    '{outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
+      command: $cmd[0:1000], log_tail: $log, results: (if $big then null else $r[0] end)}' >"$payload"
+  status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
+    curl -sS --max-time 60 --retry 3 --config - -H 'Content-Type: application/json' \
+      --data-binary "@$payload" -o "$answer" -w '%{http_code}' "$RESULTS_URL" 2>/dev/null) || status=000
+  rm -f "$payload" "$STATE/test-tail.log"
+  case $status in
+    2??) note "posted the results to Shipyard: $(jq -r '.check_run_url // empty' "$answer" 2>/dev/null)" ;;
+    *) echo "::warning title=rystic-action::Shipyard did not take the results (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
+  esac
+  rm -f "$answer"
+}
+
 docker_host
 case ${1:-} in
-  check | install | login | up | start | wait | logs | down | report) "cmd_$1" ;;
-  test) as_user "$(input RUN)" ;;
+  check | install | login | up | start | wait | test | logs | down | report | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report" ;;
+  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report|post" ;;
 esac
