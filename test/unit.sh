@@ -576,6 +576,14 @@ assert "post-redacts-overlap: longest first, each line" jq -e '.log_tail == "x *
 { head -c 65530 /dev/zero | tr '\0' a; printf 'sk_live_9876543210zz\n'; } | test_log
 post_case post-redacts-edge 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
 assert "post-redacts-edge: nothing of the secret" jq -e '(.log_tail | contains("98765") | not) and (.log_tail | endswith("***\n"))' "$WORK/shipyard-body"
+# A secret cut at the window's start is dropped with it, however many bytes a character takes.
+{ printf 'start sk_live_9876543210zz'; head -c 2061 /dev/zero | tr '\0' b; for _ in $(seq 43000); do printf '\342\234\223'; done; printf '\n'; } | test_log
+post_case post-redacts-window 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
+assert "post-redacts-window: nothing of a secret the window cut" jq -e '.log_tail | contains("543210") | not' "$WORK/shipyard-body"
+# A line of a multi-line secret that is only blanks is not a secret.
+printf 'a        b\n' | test_log
+post_case post-redacts-blank 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_CREDENTIALS=$'{\n        \n"k":"v"}'
+assert "post-redacts-blank: blanks survive" jq -e '.log_tail == "a        b\n"' "$WORK/shipyard-body"
 test_log <"$WORK/post-test.log"
 
 # Only the end of a long test log goes, and a results file too large to send is left out.

@@ -616,12 +616,20 @@ cmd_post() {
   echo "::add-mask::$tok"
   started=$(state_get started)
   [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
-  # Twice the bytes sent, so a secret cut at the edge is redacted whole first.
+  # The log as the test left it, cut to a window of twice the bytes sent;
+  # cut says the window starts mid-log, where a secret may start cut short.
+  local window=$((2 * POST_LOG_BYTES)) cut=false
   bytes=$(state_get test_log_bytes)
-  { head -c "${bytes:-0}" "$STATE/test.log" 2>/dev/null | tail -c $((2 * POST_LOG_BYTES)) || true; } >"$STATE/test-tail.log"
-  post_payload "$results" "$duration" false >"$payload"
+  [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
+  if [ "$bytes" -gt "$window" ]; then
+    cut=true
+    { tail -c +$((bytes - window + 1)) "$STATE/test.log" 2>/dev/null | head -c "$window" || true; } >"$STATE/test-tail.log"
+  else
+    { head -c "$bytes" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
+  fi
+  post_payload "$results" "$duration" false "$cut" >"$payload"
   if [ "$(wc -c <"$payload")" -gt "$POST_MAX_BYTES" ]; then
-    post_payload "$results" "$duration" true >"$payload"
+    post_payload "$results" "$duration" true "$cut" >"$payload"
   fi
   status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
     curl -sS --max-time 60 --retry 3 --config - -H 'Content-Type: application/json' \
@@ -634,17 +642,21 @@ cmd_post() {
   rm -f "$answer"
 }
 
-# post_payload RESULTS DURATION DROP: the compact JSON post sends, without
-# results.json when DROP is true. The log loses each value of 8 or more
-# characters, and each such line of one, held by an environment variable
-# whose name says it is secret, longest first, since the App's copy is not
-# masked as the job's log is; then it is cut to its last POST_LOG_BYTES.
+# post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
+# without results.json when DROP is true. The log loses each value, and each
+# trimmed line of one, of 8 or more characters held by an environment
+# variable whose name says it is secret, longest first, since the App's copy
+# is not masked as the job's log is. When CUT, the window's first characters
+# go too, as many as the longest secret, then it keeps its last POST_LOG_BYTES
+# characters.
 post_payload() {
   jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
-    --argjson keep "$POST_LOG_BYTES" '
+    --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" '
     [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
-      | .value | (., split("\n")[]) | select(length >= 8)] | unique | sort_by(-length) as $secrets
-    | (reduce $secrets[] as $s ($log; split($s) | join("***"))) as $clean
+      | .value | (., (split("\n")[] | sub("^\\s+"; "") | sub("\\s+$"; ""))) | select(length >= 8)]
+      | unique | sort_by(-length) as $secrets
+    | (reduce $secrets[] as $s ($log; split($s) | join("***")))
+    | (if $cut then .[($secrets[0] // "" | length):] else . end) as $clean
     | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
        log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
        results: (if $drop then null else $r[0] end)}'
