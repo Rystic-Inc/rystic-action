@@ -520,6 +520,11 @@ trap 'rm -rf "$WORK"; [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null
 for _ in $(seq 50); do curl -fsS -o /dev/null "http://127.0.0.1:$SHIPYARD_PORT/up" 2>/dev/null && break; sleep 0.1; done
 OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$SHIPYARD_PORT/token?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token-1234
   RYSTIC_RESULTS_URL="http://127.0.0.1:$SHIPYARD_PORT/v1/results")
+# test_log: stdin becomes the post-check run's test log, all of it read by post.
+test_log() {
+  cat >"$WORK/state-post-check/test.log"
+  wc -c <"$WORK/state-post-check/test.log" | tr -d ' ' >"$WORK/state-post-check/vars/test_log_bytes"
+}
 post_case() {
   local name=$1 status=$2 answer=$3
   shift 3
@@ -558,14 +563,23 @@ assert "post-unreachable: never fails the run" [ "$rc" = 0 ]
 assert "post-unreachable: warns" grep -qF '::warning title=rystic-action::Shipyard did not take the results' <<<"$out"
 
 # A secret the test printed, held by a variable whose name says so, is not sent.
-printf 'calling with sk_live_abcdef123456 now\nshort=abc\n' >"$WORK/state-post-check/test.log"
+printf 'calling with sk_live_abcdef123456 now\nshort=abc\n' | test_log
 post_case post-redacts 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_abcdef123456 MY_KEY=abc PLAIN=sk_live_abcdef123456x
 assert "post-redacts: passes" [ "$rc" = 0 ]
 assert "post-redacts: replaces the secret" jq -e '.log_tail == "calling with *** now\nshort=abc\n"' "$WORK/shipyard-body"
-cp "$WORK/post-test.log" "$WORK/state-post-check/test.log"
+# The longer of two overlapping secrets goes whole, and a multi-line secret line by line.
+printf 'x abcdefghSECRETTAIL y\nkey line: QQQQQQQQQQQQQQQQ\n' | test_log
+post_case post-redacts-overlap 200 '{"check_run_url":"u"}' "${OIDC[@]}" A_KEY=abcdefgh B_SECRET=abcdefghSECRETTAIL \
+  PK_KEY=$'-----BEGIN-----\nQQQQQQQQQQQQQQQQ\n-----END-----'
+assert "post-redacts-overlap: longest first, each line" jq -e '.log_tail == "x *** y\nkey line: ***\n"' "$WORK/shipyard-body"
+# A secret that crosses the cut is redacted before the cut, so no part of it goes.
+{ head -c 65530 /dev/zero | tr '\0' a; printf 'sk_live_9876543210zz\n'; } | test_log
+post_case post-redacts-edge 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
+assert "post-redacts-edge: nothing of the secret" jq -e '(.log_tail | contains("98765") | not) and (.log_tail | endswith("***\n"))' "$WORK/shipyard-body"
+test_log <"$WORK/post-test.log"
 
 # Only the end of a long test log goes, and a results file too large to send is left out.
-seq 1 200000 >"$WORK/state-post-check/test.log"
+seq 1 200000 | test_log
 cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
 jq --arg pad "$(head -c 960000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
 post_case post-bounded 200 '{"check_run_url":"u"}' "${OIDC[@]}"
@@ -575,16 +589,33 @@ assert "post-bounded: leaves the large results out but keeps the verdict" jq -e 
 assert "post-bounded: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
 # A log of control bytes grows six times in JSON; with a results file near the
 # limit, the upload still stays under 1 MiB.
-head -c 65536 /dev/zero | tr '\0' '\033' >"$WORK/state-post-check/test.log"
+head -c 65536 /dev/zero | tr '\0' '\033' | test_log
 jq --arg pad "$(head -c 700000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
 post_case post-escaped 200 '{"check_run_url":"u"}' "${OIDC[@]}"
 assert "post-escaped: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
 assert "post-escaped: keeps the verdict" jq -e '.outcome == "failed" and .results == null' "$WORK/shipyard-body"
 cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
-cp "$WORK/post-test.log" "$WORK/state-post-check/test.log"
+test_log <"$WORK/post-test.log"
 
 SUB='post' STATE_OF=post-off-check run_case post-off "${OIDC[@]}"
 assert "post-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+# Output a left-running process writes after the test ends is not what post reads.
+expect_ok post-late-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='(sleep 7; echo late) & echo started'
+env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$WORK" RYSTIC_ACTION_STATE="$WORK/state-post-late-check" \
+  bash "$SCRIPT" test >/dev/null 2>&1
+SUB='report' STATE_OF=post-late-check run_case post-late-report "${OK_STEPS[@]}" OUTCOME_RUN=success
+sleep 3
+printf 200 >"$WORK/shipyard-status"; printf '{}' >"$WORK/shipyard-answer"; rm -f "$WORK/shipyard-body"
+SUB='post' STATE_OF=post-late-check run_case post-late "${OIDC[@]}"
+assert "post-late: the log ends where the test did" jq -e '.log_tail == "started\n"' "$WORK/shipyard-body"
+# With no FIFO to be had, the test runs as without post-results.
+expect_ok post-nofifo-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='echo ran; exit 3'
+mkdir -p "$WORK/state-post-nofifo-check/test.fifo/x"
+chmod 500 "$WORK/state-post-nofifo-check/test.fifo"
+SUB='test' STATE_OF=post-nofifo-check run_case post-nofifo INPUT_RUN=
+chmod 700 "$WORK/state-post-nofifo-check/test.fifo"
+assert "post-nofifo: the test ran, with its status" bash -c '[ "$1" = 3 ] && grep -qx ran <<<"$2"' _ "$rc" "$out"
+assert "post-nofifo: warns" grep -qF 'no FIFO could be made' <<<"$out"
 
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"

@@ -564,21 +564,26 @@ report_summary() {
 # cmd_test: runs the run command, with its status. With post-results its
 # output, stderr too, also goes to $STATE/test.log through tee on a FIFO. Only
 # the command is waited for: a process it leaves running holds the FIFO open,
-# so tee gets 5 seconds to finish, then is left to the runner's cleanup.
+# so tee gets 5 seconds to finish, then is left to the runner's cleanup, and
+# the log's length then is all post reads. Without a FIFO it runs as without
+# post-results.
 cmd_test() {
-  if [ "$(input POST_RESULTS)" != true ]; then
+  local fifo=$STATE/test.fifo status=0 tee_pid
+  if [ "$(input POST_RESULTS)" = true ] && ! { rm -rf "$fifo" && mkfifo "$fifo"; } 2>/dev/null; then
+    echo "::warning title=rystic-action::no FIFO could be made in $STATE, so the test's output will not be posted"
+  fi
+  if [ ! -p "$fifo" ]; then
     as_user "$(input RUN)"
     return
   fi
-  local fifo=$STATE/test.fifo status=0 tee_pid
-  rm -f "$fifo" && mkfifo "$fifo"
   tee "$STATE/test.log" <"$fifo" &
   tee_pid=$!
   (as_user "$(input RUN)") >"$fifo" 2>&1 || status=$?
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5; do
     kill -0 "$tee_pid" 2>/dev/null || break
-    sleep 0.5
+    sleep 1
   done
+  state_set test_log_bytes "$(wc -c <"$STATE/test.log" 2>/dev/null | tr -d ' ' || echo 0)"
   rm -f "$fifo"
   return "$status"
 }
@@ -591,7 +596,7 @@ cmd_test() {
 cmd_post() {
   [ "$(input POST_RESULTS)" = true ] || return 0
   local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
-  local tok status started duration=null
+  local tok status started duration=null bytes
   if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
     echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
     return 0
@@ -611,7 +616,9 @@ cmd_post() {
   echo "::add-mask::$tok"
   started=$(state_get started)
   [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
-  { tail -c "$POST_LOG_BYTES" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
+  # Twice the bytes sent, so a secret cut at the edge is redacted whole first.
+  bytes=$(state_get test_log_bytes)
+  { head -c "${bytes:-0}" "$STATE/test.log" 2>/dev/null | tail -c $((2 * POST_LOG_BYTES)) || true; } >"$STATE/test-tail.log"
   post_payload "$results" "$duration" false >"$payload"
   if [ "$(wc -c <"$payload")" -gt "$POST_MAX_BYTES" ]; then
     post_payload "$results" "$duration" true >"$payload"
@@ -629,14 +636,17 @@ cmd_post() {
 
 # post_payload RESULTS DURATION DROP: the compact JSON post sends, without
 # results.json when DROP is true. The log loses each value of 8 or more
-# characters held by an environment variable whose name says it is secret,
-# since the App's copy of the log is not masked as the job's log is.
+# characters, and each such line of one, held by an environment variable
+# whose name says it is secret, longest first, since the App's copy is not
+# masked as the job's log is; then it is cut to its last POST_LOG_BYTES.
 post_payload() {
-  jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" '
+  jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
+    --argjson keep "$POST_LOG_BYTES" '
     [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
-      | .value | select(length >= 8)] as $secrets
+      | .value | (., split("\n")[]) | select(length >= 8)] | unique | sort_by(-length) as $secrets
+    | (reduce $secrets[] as $s ($log; split($s) | join("***"))) as $clean
     | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
-       log_tail: (reduce $secrets[] as $s ($log; split($s) | join("***"))),
+       log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
        results: (if $drop then null else $r[0] end)}'
 }
 
