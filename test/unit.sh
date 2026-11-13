@@ -459,6 +459,189 @@ SUB='down' STATE_OF=app-backgrounds-itself run_case app-backgrounds-itself-down
 sleep 1
 assert "app-backgrounds-itself: down stops it" bash -c "! curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:$LATE/"
 
+# --- posting the results to the Shipyard GitHub App ------------------------------------
+expect_fail post-results-not-boolean 'post-results must be true or false, not yes' "$L" "$STACK" INPUT_POST_RESULTS=yes
+expect_ok post-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='printf "line %s\n" $(seq 1 5); echo to-stderr >&2; exit 5'
+SUB='test' STATE_OF=post-check run_case post-test INPUT_RUN=
+cp "$WORK/state-post-check/test.log" "$WORK/post-test.log"
+assert "post-test: the test's exit status is kept" [ "$rc" = 5 ]
+assert "post-test: its output still reaches the log" grep -qx 'line 5' <<<"$out"
+assert "post-test: and is saved, stderr too" grep -qx 'to-stderr' "$WORK/state-post-check/test.log"
+SUB='report' STATE_OF=post-check run_case post-report "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "post-report: passes" [ "$rc" = 0 ]
+# A process the test command leaves running does not hold the step open.
+expect_ok post-bg-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='sleep 20 & echo started'
+bg_start=$SECONDS
+env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$WORK" RYSTIC_ACTION_STATE="$WORK/state-post-bg-check" \
+  bash "$SCRIPT" test >"$WORK/post-test-bg.out" 2>&1
+bg_rc=$? bg_took=$((SECONDS - bg_start))
+assert "post-test-bg: exits 0" [ "$bg_rc" = 0 ]
+assert "post-test-bg: within seconds, not when the process ends" [ "$bg_took" -lt 12 ]
+assert "post-test-bg: its output is saved" grep -qx 'started' "$WORK/state-post-bg-check/test.log"
+# A test log that cannot be written never fails a passing test.
+expect_ok post-unwritable-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='echo fine'
+mkdir -p "$WORK/state-post-unwritable-check/test.log"
+SUB='test' STATE_OF=post-unwritable-check run_case post-unwritable INPUT_RUN=
+assert "post-unwritable: the test's status is kept" [ "$rc" = 0 ]
+assert "post-unwritable: its output still reaches the log" grep -qx 'fine' <<<"$out"
+# Without post-results, the test's output is not saved.
+expect_ok post-off-check "$L" "$STACK"
+SUB='test' STATE_OF=post-off-check run_case post-off-test INPUT_RUN=
+assert "post-off-test: saves no test output" [ ! -e "$WORK/state-post-off-check/test.log" ]
+
+# A fake GitHub OIDC endpoint and Shipyard: each records what it was sent,
+# and Shipyard answers $WORK/shipyard-status with $WORK/shipyard-answer.
+cat >"$WORK/fake-shipyard.py" <<'PY'
+import json, sys, http.server, socketserver, urllib.parse
+work = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        with open(work + "/oidc-request", "w") as f:
+            f.write(self.headers.get("Authorization", "") + "\n" + u.query + "\n")
+        body = json.dumps({"value": "oidc-header.oidc-claims.oidc-signature"}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(n)
+        with open(work + "/shipyard-body", "wb") as f: f.write(data)
+        with open(work + "/shipyard-auth", "w") as f: f.write(self.headers.get("Authorization", ""))
+        status = int(open(work + "/shipyard-status").read())
+        body = open(work + "/shipyard-answer", "rb").read()
+        self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+SHIPYARD_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+python3 "$WORK/fake-shipyard.py" "$SHIPYARD_PORT" "$WORK" >/dev/null 2>&1 &
+SHIPYARD_PID=$!
+trap 'rm -rf "$WORK"; [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null; [ -z "${SHIPYARD_PID:-}" ] || kill "$SHIPYARD_PID" 2>/dev/null' EXIT
+for _ in $(seq 50); do curl -fsS -o /dev/null "http://127.0.0.1:$SHIPYARD_PORT/up" 2>/dev/null && break; sleep 0.1; done
+OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$SHIPYARD_PORT/token?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token-1234
+  RYSTIC_RESULTS_URL="http://127.0.0.1:$SHIPYARD_PORT/v1/results")
+# test_log: stdin becomes the post-check run's test log, all of it read by post.
+test_log() {
+  cat >"$WORK/state-post-check/test.log"
+  wc -c <"$WORK/state-post-check/test.log" | tr -d ' ' >"$WORK/state-post-check/vars/test_log_bytes"
+}
+post_case() {
+  local name=$1 status=$2 answer=$3
+  shift 3
+  printf '%s' "$status" >"$WORK/shipyard-status"
+  printf '%s' "$answer" >"$WORK/shipyard-answer"
+  rm -f "$WORK/shipyard-body" "$WORK/shipyard-auth" "$WORK/oidc-request"
+  SUB='post' STATE_OF=post-check run_case "$name" "$@"
+}
+
+post_case post-ok 200 '{"check_run_url":"https://github.com/acme/web/runs/9","comment_url":null}' "${OIDC[@]}"
+assert "post-ok: passes" [ "$rc" = 0 ]
+assert "post-ok: asks GitHub for a token with the request token" grep -qx 'bearer request-token-1234' "$WORK/oidc-request"
+assert "post-ok: for Shipyard's audience" grep -qiF 'api-version=2.0&audience=https%3A%2F%2Fapp.rystic.ai' "$WORK/oidc-request"
+assert "post-ok: sends the OIDC token to Shipyard" [ "$(cat "$WORK/shipyard-auth")" = 'Bearer oidc-header.oidc-claims.oidc-signature' ]
+assert "post-ok: sends the outcome, step, results and log" jq -e '.outcome == "failed" and .failing_step == "run"
+  and .results.outcome == "failed" and (.log_tail | contains("line 5"))
+  and (.duration_seconds | type == "number" and . >= 0)' "$WORK/shipyard-body"
+assert "post-ok: sends no command, which may hold a secret" jq -e 'has("command") | not' "$WORK/shipyard-body"
+assert "post-ok: names the check" grep -qF 'https://github.com/acme/web/runs/9' <<<"$out"
+assert "post-ok: masks the OIDC token" grep -qx '::add-mask::oidc-header.oidc-claims.oidc-signature' <<<"$out"
+never_echoes "post-ok: OIDC token" 'oidc-header.oidc-claims.oidc-signature'
+never_echoes "post-ok: request token" 'request-token-1234'
+assert "post-ok: leaves no payload behind" [ ! -e "$WORK/state-post-check/post.json" ]
+
+post_case post-refused 403 '{"error":"Shipyard is not installed on acme/web"}' "${OIDC[@]}"
+assert "post-refused: never fails the run" [ "$rc" = 0 ]
+assert "post-refused: warns with Shipyard's reason" grep -qF '::warning title=rystic-action::Shipyard did not take the results (HTTP 403): Shipyard is not installed on acme/web' <<<"$out"
+
+post_case post-no-permission 200 '{}'
+assert "post-no-permission: never fails the run" [ "$rc" = 0 ]
+assert "post-no-permission: says what to add" grep -qF 'id-token: write' <<<"$out"
+assert "post-no-permission: sends nothing" [ ! -e "$WORK/shipyard-body" ]
+
+post_case post-unreachable 200 '{}' "${OIDC[@]}" RYSTIC_RESULTS_URL="http://127.0.0.1:$CLOSED/v1/results"
+assert "post-unreachable: never fails the run" [ "$rc" = 0 ]
+assert "post-unreachable: warns" grep -qF '::warning title=rystic-action::Shipyard did not take the results' <<<"$out"
+
+# A secret the test printed, held by a variable whose name says so, is not sent.
+printf 'calling with sk_live_abcdef123456 now\nshort=abc\n' | test_log
+post_case post-redacts 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_abcdef123456 MY_KEY=abc PLAIN=sk_live_abcdef123456x
+assert "post-redacts: passes" [ "$rc" = 0 ]
+assert "post-redacts: replaces the secret" jq -e '.log_tail == "calling with *** now\nshort=abc\n"' "$WORK/shipyard-body"
+# The longer of two overlapping secrets goes whole, and a multi-line secret line by line.
+printf 'x abcdefghSECRETTAIL y\nkey line: QQQQQQQQQQQQQQQQ\n' | test_log
+post_case post-redacts-overlap 200 '{"check_run_url":"u"}' "${OIDC[@]}" A_KEY=abcdefgh B_SECRET=abcdefghSECRETTAIL \
+  PK_KEY=$'-----BEGIN-----\nQQQQQQQQQQQQQQQQ\n-----END-----'
+assert "post-redacts-overlap: longest first, each line" jq -e '.log_tail == "x *** y\nkey line: ***\n"' "$WORK/shipyard-body"
+# A secret that crosses the cut is redacted before the cut, so no part of it goes.
+{ head -c 65530 /dev/zero | tr '\0' a; printf 'sk_live_9876543210zz\n'; } | test_log
+post_case post-redacts-edge 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
+assert "post-redacts-edge: nothing of the secret" jq -e '(.log_tail | contains("98765") | not) and (.log_tail | endswith("***\n"))' "$WORK/shipyard-body"
+# A secret cut at the window's start is dropped with it, however many bytes a character takes.
+{ printf 'start sk_live_9876543210zz'; head -c 2061 /dev/zero | tr '\0' b; for _ in $(seq 43000); do printf '\342\234\223'; done; printf '\n'; } | test_log
+post_case post-redacts-window 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
+assert "post-redacts-window: nothing of a secret the window cut" jq -e '.log_tail | contains("543210") | not' "$WORK/shipyard-body"
+# A window that starts inside a secret's first character drops what is left of it.
+# The rest is three-byte characters, so the window holds fewer than are kept.
+{ printf 'start \360\237\224\221abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzb'
+  for _ in $(seq 43663); do printf '\342\234\223'; done; printf '\n'; } | test_log
+post_case post-redacts-split-char 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'\xf0\x9f\x94\x91abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz'
+assert "post-redacts-split-char: nothing of the secret" jq -e '.log_tail | contains("z") | not' "$WORK/shipyard-body"
+# A line of a multi-line secret that is only blanks is not a secret.
+printf 'a        b\n' | test_log
+post_case post-redacts-blank 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_CREDENTIALS=$'{\n        \n"k":"v"}'
+assert "post-redacts-blank: blanks survive" jq -e '.log_tail == "a        b\n"' "$WORK/shipyard-body"
+# An indented secret line goes as printed, though it is short once trimmed.
+printf 'got     pass12\n' | test_log
+post_case post-redacts-indented 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'first-line-long\n    pass12'
+assert "post-redacts-indented: redacted with its indent" jq -e '.log_tail == "got ***\n"' "$WORK/shipyard-body"
+test_log <"$WORK/post-test.log"
+
+# Only the end of a long test log goes, and a results file too large to send is left out.
+seq 1 200000 | test_log
+cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
+# A file, not an argument: Linux caps one argument at 128 KiB.
+head -c 960000 /dev/zero | tr '\0' x >"$WORK/pad"
+jq --rawfile pad "$WORK/pad" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+post_case post-bounded 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-bounded: passes" [ "$rc" = 0 ]
+assert "post-bounded: sends at most 64 KiB of log, its end" jq -e '(.log_tail | length) <= 65536 and (.log_tail | endswith("200000\n"))' "$WORK/shipyard-body"
+assert "post-bounded: leaves the large results out but keeps the verdict" jq -e '.results == null and .outcome == "failed" and .failing_step == "run"' "$WORK/shipyard-body"
+assert "post-bounded: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
+# A log of control bytes grows six times in JSON; with a results file near the
+# limit, the upload still stays under 1 MiB.
+head -c 65536 /dev/zero | tr '\0' '\033' | test_log
+# A file, not an argument: Linux caps one argument at 128 KiB.
+head -c 700000 /dev/zero | tr '\0' x >"$WORK/pad"
+jq --rawfile pad "$WORK/pad" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+post_case post-escaped 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-escaped: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
+assert "post-escaped: keeps the verdict" jq -e '.outcome == "failed" and .results == null' "$WORK/shipyard-body"
+cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
+test_log <"$WORK/post-test.log"
+
+SUB='post' STATE_OF=post-off-check run_case post-off "${OIDC[@]}"
+assert "post-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+# Output a left-running process writes after the test ends is not what post reads.
+expect_ok post-late-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='(sleep 7; echo late) & echo started'
+env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$WORK" RYSTIC_ACTION_STATE="$WORK/state-post-late-check" \
+  bash "$SCRIPT" test >/dev/null 2>&1
+SUB='report' STATE_OF=post-late-check run_case post-late-report "${OK_STEPS[@]}" OUTCOME_RUN=success
+sleep 3
+printf 200 >"$WORK/shipyard-status"; printf '{}' >"$WORK/shipyard-answer"; rm -f "$WORK/shipyard-body"
+SUB='post' STATE_OF=post-late-check run_case post-late "${OIDC[@]}"
+assert "post-late: the log ends where the test did" jq -e '.log_tail == "started\n"' "$WORK/shipyard-body"
+# With no FIFO to be had, the test runs as without post-results. A read-only
+# directory stops no root, so the case needs another user.
+if [ "$(id -u)" != 0 ]; then
+  expect_ok post-nofifo-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='echo ran; exit 3'
+  mkdir -p "$WORK/state-post-nofifo-check/test.fifo/x"
+  chmod 500 "$WORK/state-post-nofifo-check/test.fifo"
+  SUB='test' STATE_OF=post-nofifo-check run_case post-nofifo INPUT_RUN=
+  chmod 700 "$WORK/state-post-nofifo-check/test.fifo"
+  assert "post-nofifo: the test ran, with its status" bash -c '[ "$1" = 3 ] && grep -qx ran <<<"$2"' _ "$rc" "$out"
+  assert "post-nofifo: warns" grep -qF 'no FIFO could be made' <<<"$out"
+fi
+
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"
 SUB='test' run_case run-fails INPUT_RUN='echo failing; exit 3'

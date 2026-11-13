@@ -16,6 +16,9 @@
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
 #             the steps' outcomes and the results rystic compose wrote
+#   post      with post-results, sends them, the end of the test's output and
+#             the run's length to the Shipyard GitHub App over the job's OIDC
+#             token; a failure is a warning, never a failed run
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
@@ -32,7 +35,14 @@ export DOCKER_CONFIG=$STATE/docker-config
 export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME'
+# Where post sends the results, and the audience of the token it sends.
+RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
+RESULTS_AUDIENCE=https://app.rystic.ai
+# The most of the test's output post sends, and the most it sends at all,
+# under the App's 1 MiB; past that it leaves results.json out.
+POST_LOG_BYTES=65536
+POST_MAX_BYTES=1000000
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS'
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
 
@@ -164,6 +174,10 @@ cmd_check_inputs() {
   if [ "$INPUT_STRICT" = true ] && [ "$mode" = rystic-compose ]; then
     die "strict applies to a stack-file. With rystic compose, rystic.yaml holds the policy: set gateway: {strict: true} there."
   fi
+  case ${INPUT_POST_RESULTS:=false} in
+    true | false) ;;
+    *) die "post-results must be true or false, not $INPUT_POST_RESULTS" ;;
+  esac
   case ${INPUT_WAIT_FOR:-} in
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
@@ -183,6 +197,7 @@ cmd_check_inputs() {
   local name
   for name in $SAVED_INPUTS; do state_set "INPUT_$name" "$(eval "printf '%s' \"\${INPUT_$name:-}\"")"; done
   state_set workdir "$(pwd)"
+  state_set started "$(date +%s)"
   state_set mode "$mode"
   state_set credential "$1"
   state_set file "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
@@ -546,10 +561,111 @@ report_summary() {
   echo "The full results are results.json in the run's results artifact."
 }
 
+# cmd_test: runs the run command, with its status. With post-results its
+# output, stderr too, also goes to $STATE/test.log through tee on a FIFO. Only
+# the command is waited for: a process it leaves running holds the FIFO open,
+# so tee gets 5 seconds to finish, then is left to the runner's cleanup, and
+# the log's length then is all post reads. Without a FIFO it runs as without
+# post-results.
+cmd_test() {
+  local fifo=$STATE/test.fifo status=0 tee_pid
+  if [ "$(input POST_RESULTS)" = true ] && ! { rm -rf "$fifo" && mkfifo "$fifo"; } 2>/dev/null; then
+    echo "::warning title=rystic-action::no FIFO could be made in $STATE, so the test's output will not be posted"
+  fi
+  if [ ! -p "$fifo" ]; then
+    as_user "$(input RUN)"
+    return
+  fi
+  tee "$STATE/test.log" <"$fifo" &
+  tee_pid=$!
+  (as_user "$(input RUN)") >"$fifo" 2>&1 || status=$?
+  for _ in 1 2 3 4 5; do
+    kill -0 "$tee_pid" 2>/dev/null || break
+    sleep 1
+  done
+  state_set test_log_bytes "$(wc -c <"$STATE/test.log" 2>/dev/null | tr -d ' ' || echo 0)"
+  rm -f "$fifo"
+  return "$status"
+}
+
+# cmd_post: with post-results, sends the outcome and failing step report
+# wrote, the end of the test's output, the run's length and results.json to
+# the Shipyard GitHub App, which posts a check and a pull request comment. It
+# authenticates with the job's GitHub OIDC token, which it masks, so the
+# workflow holds no secret. Every failure is a warning.
+cmd_post() {
+  [ "$(input POST_RESULTS)" = true ] || return 0
+  local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
+  local tok status started duration=null bytes
+  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+    echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
+    return 0
+  fi
+  if ! jq -e 'type == "object"' "$results" >/dev/null 2>&1; then
+    echo "::warning title=rystic-action::there is no results.json to post"
+    return 0
+  fi
+  # The tokens go to curl on stdin, never in its arguments.
+  tok=$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+    curl -fsS --max-time 30 --retry 2 --config - --get --data-urlencode "audience=$RESULTS_AUDIENCE" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+    jq -r '.value // empty' 2>/dev/null) || tok=''
+  if [ -z "$tok" ]; then
+    echo "::warning title=rystic-action::GitHub gave no OIDC token, so the results were not posted"
+    return 0
+  fi
+  echo "::add-mask::$tok"
+  started=$(state_get started)
+  [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
+  # The log as the test left it, cut to a window of twice the bytes sent;
+  # cut says the window starts mid-log, where a secret may start cut short.
+  local window=$((2 * POST_LOG_BYTES)) cut=false
+  bytes=$(state_get test_log_bytes)
+  [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
+  if [ "$bytes" -gt "$window" ]; then
+    cut=true
+    { tail -c +$((bytes - window + 1)) "$STATE/test.log" 2>/dev/null | head -c "$window" || true; } >"$STATE/test-tail.log"
+  else
+    { head -c "$bytes" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
+  fi
+  post_payload "$results" "$duration" false "$cut" >"$payload"
+  if [ "$(wc -c <"$payload")" -gt "$POST_MAX_BYTES" ]; then
+    post_payload "$results" "$duration" true "$cut" >"$payload"
+  fi
+  status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
+    curl -sS --max-time 60 --retry 3 --config - -H 'Content-Type: application/json' \
+      --data-binary "@$payload" -o "$answer" -w '%{http_code}' "$RESULTS_URL" 2>/dev/null) || status=000
+  rm -f "$payload" "$STATE/test-tail.log"
+  case $status in
+    2??) note "posted the results to Shipyard: $(jq -r '.check_run_url // empty' "$answer" 2>/dev/null)" ;;
+    *) echo "::warning title=rystic-action::Shipyard did not take the results (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
+  esac
+  rm -f "$answer"
+}
+
+# post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
+# without results.json when DROP is true. The log loses each value, and each
+# non-blank line of one, as is and trimmed, of 8 or more characters held by
+# an environment variable whose name says it is secret, longest first, since
+# the App's copy is not masked as the job's log is. When CUT, the window's
+# first characters go too, as many as the longest secret and the 3 a split
+# character can add, then it keeps its last POST_LOG_BYTES characters.
+post_payload() {
+  jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
+    --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" '
+    [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
+      | .value | (., (split("\n")[] | (sub("^\\s+"; "") | sub("\\s+$"; "")) as $t | if $t == "" then empty else ., $t end))
+      | select(length >= 8)]
+      | unique | sort_by(-length) as $secrets
+    | (reduce $secrets[] as $s ($log; split($s) | join("***")))
+    | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
+    | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
+       log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
+       results: (if $drop then null else $r[0] end)}'
+}
+
 docker_host
 case ${1:-} in
-  check | install | login | up | start | wait | logs | down | report) "cmd_$1" ;;
-  test) as_user "$(input RUN)" ;;
+  check | install | login | up | start | wait | test | logs | down | report | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report" ;;
+  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report|post" ;;
 esac

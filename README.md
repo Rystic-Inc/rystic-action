@@ -47,6 +47,7 @@ The job fails when the test command fails.
 5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 6. Runs `run`. Its exit status is the step's.
 7. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
+8. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which posts a check and a pull request comment.
 
 ## The credential
 
@@ -72,6 +73,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
+| `post-results` | no | `false` | Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a `Shipyard` check and a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
 `start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack. With `rystic compose`, they get `COMPOSE_PROJECT_NAME`, so `rystic compose exec` and `rystic compose reset` reach the stack.
@@ -113,6 +115,24 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
 - `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
 - A reader ignores keys it does not know, and refuses another `schema`.
+
+## A check and a comment from Shipyard
+
+With the Shipyard GitHub App installed on the repository, `post-results: true` has the action send each run's results to the App, which posts a check named `Shipyard` on the commit and keeps one comment on the pull request, updated on each run. The check shows whether the run passed, the step that failed, the end of the test output when the run did not pass, and the services your app reached that no simulator answered. The comment shows the steps and links to the check.
+
+The action proves which repository and run it comes from with the job's GitHub OIDC token, so the workflow needs no extra secret, only this permission:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+It sends the outcome, the failing step, the run's length, up to the last 65,536 characters of the test command's output and `results.json` (left out when the upload would pass 1 MB). The test command's output then also goes to a file, with stderr joined to stdout. A post that fails is a warning in the log and never fails the job. Pull requests from forks get no OIDC token, and runs started by `pull_request_target` or `workflow_run` are refused, so neither gets a check.
+
+GitHub masks secrets in the job's log, but not in the copy the action sends. Before sending, the action replaces with `***` each value of 8 or more characters, and each non-blank line of one, as printed or trimmed, of 8 or more characters, held by an environment variable whose name has `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `LICENSE`, `AUTH`, `COOKIE` or `SESSION` in it. A secret under another name stays as printed, so the check shows the end of the test output only for private and internal repositories. On a public repository it links to the job's log instead.
+
+Every job of a run that posts updates the same check, and the check keeps the worst outcome among them, so a passing matrix leg never hides a failing one. Two workflows that both post on one commit each get a `Shipyard` check, and GitHub shows the later one.
 
 ## Calls to the real hosts
 
