@@ -585,7 +585,7 @@ assert "post-redacts-window: nothing of a secret the window cut" jq -e '.log_tai
 { printf 'start \360\237\224\221abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzb'
   for _ in $(seq 43663); do printf '\342\234\223'; done; printf '\n'; } | test_log
 post_case post-redacts-split-char 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'\xf0\x9f\x94\x91abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz'
-assert "post-redacts-split-char: nothing of the secret" jq -e '.log_tail | contains("yz") | not' "$WORK/shipyard-body"
+assert "post-redacts-split-char: nothing of the secret" jq -e '.log_tail | contains("z") | not' "$WORK/shipyard-body"
 # A line of a multi-line secret that is only blanks is not a secret.
 printf 'a        b\n' | test_log
 post_case post-redacts-blank 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_CREDENTIALS=$'{\n        \n"k":"v"}'
