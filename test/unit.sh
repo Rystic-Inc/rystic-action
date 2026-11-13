@@ -580,6 +580,12 @@ assert "post-redacts-edge: nothing of the secret" jq -e '(.log_tail | contains("
 { printf 'start sk_live_9876543210zz'; head -c 2061 /dev/zero | tr '\0' b; for _ in $(seq 43000); do printf '\342\234\223'; done; printf '\n'; } | test_log
 post_case post-redacts-window 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_9876543210zz
 assert "post-redacts-window: nothing of a secret the window cut" jq -e '.log_tail | contains("543210") | not' "$WORK/shipyard-body"
+# A window that starts inside a secret's first character drops what is left of it.
+# The rest is three-byte characters, so the window holds fewer than are kept.
+{ printf 'start \360\237\224\221abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzb'
+  for _ in $(seq 43663); do printf '\342\234\223'; done; printf '\n'; } | test_log
+post_case post-redacts-split-char 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'\xf0\x9f\x94\x91abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz'
+assert "post-redacts-split-char: nothing of the secret" jq -e '.log_tail | contains("yz") | not' "$WORK/shipyard-body"
 # A line of a multi-line secret that is only blanks is not a secret.
 printf 'a        b\n' | test_log
 post_case post-redacts-blank 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_CREDENTIALS=$'{\n        \n"k":"v"}'
