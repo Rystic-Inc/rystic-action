@@ -38,10 +38,10 @@ INSTALL_URL=https://www.rystic.ai/install.sh
 # Where post sends the results, and the audience of the token it sends.
 RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
 RESULTS_AUDIENCE=https://app.rystic.ai
-# The most of the test's output and of results.json that post sends, so the
-# upload stays under the App's 1 MiB.
+# The most of the test's output post sends, and the most it sends at all,
+# under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
-POST_RESULTS_BYTES=786432
+POST_MAX_BYTES=1000000
 SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS'
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
@@ -561,25 +561,37 @@ report_summary() {
   echo "The full results are results.json in the run's results artifact."
 }
 
-# cmd_test: runs the run command. With post-results, its output, stderr
-# too, is also kept for post; the pipe's status is the command's.
+# cmd_test: runs the run command, with its status. With post-results its
+# output, stderr too, also goes to $STATE/test.log through tee on a FIFO. Only
+# the command is waited for: a process it leaves running holds the FIFO open,
+# so tee gets 5 seconds to finish, then is left to the runner's cleanup.
 cmd_test() {
-  if [ "$(input POST_RESULTS)" = true ]; then
-    (as_user "$(input RUN)") 2>&1 | tee "$STATE/test.log"
+  if [ "$(input POST_RESULTS)" != true ]; then
+    as_user "$(input RUN)"
     return
   fi
-  as_user "$(input RUN)"
+  local fifo=$STATE/test.fifo status=0 tee_pid
+  rm -f "$fifo" && mkfifo "$fifo"
+  tee "$STATE/test.log" <"$fifo" &
+  tee_pid=$!
+  (as_user "$(input RUN)") >"$fifo" 2>&1 || status=$?
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$tee_pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  rm -f "$fifo"
+  return "$status"
 }
 
 # cmd_post: with post-results, sends the outcome and failing step report
-# wrote, the end of the test's output, the run's length, the run command and
-# results.json to the Shipyard GitHub App, which posts a check and a pull
-# request comment. It authenticates with the job's GitHub OIDC token, which it
-# masks, so the workflow holds no secret. Every failure is a warning.
+# wrote, the end of the test's output, the run's length and results.json to
+# the Shipyard GitHub App, which posts a check and a pull request comment. It
+# authenticates with the job's GitHub OIDC token, which it masks, so the
+# workflow holds no secret. Every failure is a warning.
 cmd_post() {
   [ "$(input POST_RESULTS)" = true ] || return 0
   local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
-  local tok status started duration=null big=false
+  local tok status started duration=null
   if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
     echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
     return 0
@@ -599,12 +611,11 @@ cmd_post() {
   echo "::add-mask::$tok"
   started=$(state_get started)
   [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
-  [ "$(wc -c <"$results")" -le "$POST_RESULTS_BYTES" ] || big=true
   { tail -c "$POST_LOG_BYTES" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
-  jq -n --slurpfile r "$results" --rawfile log "$STATE/test-tail.log" --arg cmd "$(input RUN)" \
-    --argjson duration "$duration" --argjson big "$big" \
-    '{outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
-      command: $cmd[0:1000], log_tail: $log, results: (if $big then null else $r[0] end)}' >"$payload"
+  post_payload "$results" "$duration" false >"$payload"
+  if [ "$(wc -c <"$payload")" -gt "$POST_MAX_BYTES" ]; then
+    post_payload "$results" "$duration" true >"$payload"
+  fi
   status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
     curl -sS --max-time 60 --retry 3 --config - -H 'Content-Type: application/json' \
       --data-binary "@$payload" -o "$answer" -w '%{http_code}' "$RESULTS_URL" 2>/dev/null) || status=000
@@ -614,6 +625,19 @@ cmd_post() {
     *) echo "::warning title=rystic-action::Shipyard did not take the results (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
   esac
   rm -f "$answer"
+}
+
+# post_payload RESULTS DURATION DROP: the compact JSON post sends, without
+# results.json when DROP is true. The log loses each value of 8 or more
+# characters held by an environment variable whose name says it is secret,
+# since the App's copy of the log is not masked as the job's log is.
+post_payload() {
+  jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" '
+    [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
+      | .value | select(length >= 8)] as $secrets
+    | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
+       log_tail: (reduce $secrets[] as $s ($log; split($s) | join("***"))),
+       results: (if $drop then null else $r[0] end)}'
 }
 
 docker_host

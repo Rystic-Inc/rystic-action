@@ -463,11 +463,27 @@ assert "app-backgrounds-itself: down stops it" bash -c "! curl -fsS -o /dev/null
 expect_fail post-results-not-boolean 'post-results must be true or false, not yes' "$L" "$STACK" INPUT_POST_RESULTS=yes
 expect_ok post-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='printf "line %s\n" $(seq 1 5); echo to-stderr >&2; exit 5'
 SUB='test' STATE_OF=post-check run_case post-test INPUT_RUN=
+cp "$WORK/state-post-check/test.log" "$WORK/post-test.log"
 assert "post-test: the test's exit status is kept" [ "$rc" = 5 ]
 assert "post-test: its output still reaches the log" grep -qx 'line 5' <<<"$out"
 assert "post-test: and is saved, stderr too" grep -qx 'to-stderr' "$WORK/state-post-check/test.log"
 SUB='report' STATE_OF=post-check run_case post-report "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "post-report: passes" [ "$rc" = 0 ]
+# A process the test command leaves running does not hold the step open.
+expect_ok post-bg-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='sleep 20 & echo started'
+bg_start=$SECONDS
+env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$WORK" RYSTIC_ACTION_STATE="$WORK/state-post-bg-check" \
+  bash "$SCRIPT" test >"$WORK/post-test-bg.out" 2>&1
+bg_rc=$? bg_took=$((SECONDS - bg_start))
+assert "post-test-bg: exits 0" [ "$bg_rc" = 0 ]
+assert "post-test-bg: within seconds, not when the process ends" [ "$bg_took" -lt 12 ]
+assert "post-test-bg: its output is saved" grep -qx 'started' "$WORK/state-post-bg-check/test.log"
+# A test log that cannot be written never fails a passing test.
+expect_ok post-unwritable-check "$L" "$STACK" INPUT_POST_RESULTS=true INPUT_RUN='echo fine'
+mkdir -p "$WORK/state-post-unwritable-check/test.log"
+SUB='test' STATE_OF=post-unwritable-check run_case post-unwritable INPUT_RUN=
+assert "post-unwritable: the test's status is kept" [ "$rc" = 0 ]
+assert "post-unwritable: its output still reaches the log" grep -qx 'fine' <<<"$out"
 # Without post-results, the test's output is not saved.
 expect_ok post-off-check "$L" "$STACK"
 SUB='test' STATE_OF=post-off-check run_case post-off-test INPUT_RUN=
@@ -518,9 +534,10 @@ assert "post-ok: passes" [ "$rc" = 0 ]
 assert "post-ok: asks GitHub for a token with the request token" grep -qx 'bearer request-token-1234' "$WORK/oidc-request"
 assert "post-ok: for Shipyard's audience" grep -qiF 'api-version=2.0&audience=https%3A%2F%2Fapp.rystic.ai' "$WORK/oidc-request"
 assert "post-ok: sends the OIDC token to Shipyard" [ "$(cat "$WORK/shipyard-auth")" = 'Bearer oidc-header.oidc-claims.oidc-signature' ]
-assert "post-ok: sends the outcome, step, command, results and log" jq -e '.outcome == "failed" and .failing_step == "run"
-  and (.command | startswith("printf")) and .results.outcome == "failed" and (.log_tail | contains("line 5"))
+assert "post-ok: sends the outcome, step, results and log" jq -e '.outcome == "failed" and .failing_step == "run"
+  and .results.outcome == "failed" and (.log_tail | contains("line 5"))
   and (.duration_seconds | type == "number" and . >= 0)' "$WORK/shipyard-body"
+assert "post-ok: sends no command, which may hold a secret" jq -e 'has("command") | not' "$WORK/shipyard-body"
 assert "post-ok: names the check" grep -qF 'https://github.com/acme/web/runs/9' <<<"$out"
 assert "post-ok: masks the OIDC token" grep -qx '::add-mask::oidc-header.oidc-claims.oidc-signature' <<<"$out"
 never_echoes "post-ok: OIDC token" 'oidc-header.oidc-claims.oidc-signature'
@@ -540,16 +557,31 @@ post_case post-unreachable 200 '{}' "${OIDC[@]}" RYSTIC_RESULTS_URL="http://127.
 assert "post-unreachable: never fails the run" [ "$rc" = 0 ]
 assert "post-unreachable: warns" grep -qF '::warning title=rystic-action::Shipyard did not take the results' <<<"$out"
 
+# A secret the test printed, held by a variable whose name says so, is not sent.
+printf 'calling with sk_live_abcdef123456 now\nshort=abc\n' >"$WORK/state-post-check/test.log"
+post_case post-redacts 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_abcdef123456 MY_KEY=abc PLAIN=sk_live_abcdef123456x
+assert "post-redacts: passes" [ "$rc" = 0 ]
+assert "post-redacts: replaces the secret" jq -e '.log_tail == "calling with *** now\nshort=abc\n"' "$WORK/shipyard-body"
+cp "$WORK/post-test.log" "$WORK/state-post-check/test.log"
+
 # Only the end of a long test log goes, and a results file too large to send is left out.
 seq 1 200000 >"$WORK/state-post-check/test.log"
 cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
-jq --arg pad "$(head -c 900000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+jq --arg pad "$(head -c 960000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
 post_case post-bounded 200 '{"check_run_url":"u"}' "${OIDC[@]}"
 assert "post-bounded: passes" [ "$rc" = 0 ]
 assert "post-bounded: sends at most 64 KiB of log, its end" jq -e '(.log_tail | length) <= 65536 and (.log_tail | endswith("200000\n"))' "$WORK/shipyard-body"
 assert "post-bounded: leaves the large results out but keeps the verdict" jq -e '.results == null and .outcome == "failed" and .failing_step == "run"' "$WORK/shipyard-body"
 assert "post-bounded: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
+# A log of control bytes grows six times in JSON; with a results file near the
+# limit, the upload still stays under 1 MiB.
+head -c 65536 /dev/zero | tr '\0' '\033' >"$WORK/state-post-check/test.log"
+jq --arg pad "$(head -c 700000 /dev/zero | tr '\0' x)" '. + {pad: $pad}' "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+post_case post-escaped 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-escaped: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-body")" -lt 1048576 ]
+assert "post-escaped: keeps the verdict" jq -e '.outcome == "failed" and .results == null' "$WORK/shipyard-body"
 cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
+cp "$WORK/post-test.log" "$WORK/state-post-check/test.log"
 
 SUB='post' STATE_OF=post-off-check run_case post-off "${OIDC[@]}"
 assert "post-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
