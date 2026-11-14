@@ -15,7 +15,8 @@
 #   logs      writes the simulators', gateway's, Compose services' and app's logs
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
-#             the steps' outcomes and the results rystic compose wrote
+#             the steps' outcomes, the results rystic compose wrote and the
+#             test-results reports the tests wrote
 #   post      with post-results, sends them, the end of the test's output and
 #             the run's length to the Shipyard GitHub App over the job's OIDC
 #             token; a failure is a warning, never a failed run
@@ -42,7 +43,7 @@ RESULTS_AUDIENCE=https://app.rystic.ai
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
 POST_MAX_BYTES=1000000
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS TEST_RESULTS'
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
 
@@ -505,7 +506,10 @@ cmd_report() {
     fi
   fi
   results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
-  jq --arg o "$outcome" --arg s "$failing" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}' <<<"$results" >"$out"
+  # A file, not an argument: Linux caps one argument at 128 KiB.
+  report_tests >"$STATE/tests.json"
+  jq --arg o "$outcome" --arg s "$failing" --slurpfile tests "$STATE/tests.json" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}
+    + (if $tests[0] == null then {} else {tests: $tests[0]} end)' <<<"$results" >"$out"
   # Each teardown replaces the file whole, so the outcome joins this run's counts only.
   if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
     echo "::warning title=rystic-action::the outcome could not be added to $cli"
@@ -517,6 +521,33 @@ cmd_report() {
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
   report_summary "$outcome" "$failing" "$mode" "$fresh" <"$out" >>"$GITHUB_STEP_SUMMARY" ||
     echo "::warning title=rystic-action::the job summary could not be written"
+}
+
+# report_tests: the tests the test-results reports hold, as test-results.py
+# prints them, read from the reports written since the tests started; null
+# with no input, no tests run, no python3, or no report.
+report_tests() {
+  local patterns since dir root tests
+  patterns=$(input TEST_RESULTS) since=$(state_get test_started) dir=$(state_get workdir)
+  if [ -z "$patterns" ] || ! [[ $since =~ ^[0-9]+$ ]]; then echo null; return; fi
+  if ! command -v python3 >/dev/null; then
+    echo "::warning title=rystic-action::python3 is not installed on this runner, so the test reports were not read" >&2
+    echo null
+    return
+  fi
+  root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || root=$dir
+  # The patterns split on whitespace and are globbed by the reader, not here.
+  set -f
+  # shellcheck disable=SC2086
+  tests=$(python3 "$(dirname "$0")/test-results.py" "$root" "$dir" "$since" $patterns 2>/dev/null) || tests=''
+  set +f
+  if ! jq -e 'type == "object" or type == "null"' >/dev/null 2>&1 <<<"$tests"; then
+    echo "::warning title=rystic-action::the test reports could not be read" >&2
+    tests=null
+  elif [ "$tests" = null ]; then
+    echo "::warning title=rystic-action::no test report matched $(tr '\n' ' ' <<<"$patterns" | sed 's/ *$//') written since the tests started, so the results name no tests" >&2
+  fi
+  printf '%s\n' "${tests:-null}"
 }
 
 # report_summary OUTCOME FAILING MODE FRESH: the job summary's Markdown for the
@@ -569,6 +600,7 @@ report_summary() {
 # post-results.
 cmd_test() {
   local fifo=$STATE/test.fifo status=0 tee_pid
+  state_set test_started "$(date +%s)"
   if [ "$(input POST_RESULTS)" = true ] && ! { rm -rf "$fifo" && mkfifo "$fifo"; } 2>/dev/null; then
     echo "::warning title=rystic-action::no FIFO could be made in $STATE, so the test's output will not be posted"
   fi
@@ -643,7 +675,8 @@ cmd_post() {
 }
 
 # post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
-# without results.json when DROP is true. The log loses each value, and each
+# without results.json when DROP is true. The log, and each string of a
+# failing test in results.json, loses each value, and each
 # non-blank line of one, as is and trimmed, of 8 or more characters held by
 # an environment variable whose name says it is secret, longest first, since
 # the App's copy is not masked as the job's log is. When CUT, the window's
@@ -656,11 +689,22 @@ post_payload() {
       | .value | (., (split("\n")[] | (sub("^\\s+"; "") | sub("\\s+$"; "")) as $t | if $t == "" then empty else ., $t end))
       | select(length >= 8)]
       | unique | sort_by(-length) as $secrets
-    | (reduce $secrets[] as $s ($log; split($s) | join("***")))
+    | def redact: reduce $secrets[] as $s (.; split($s) | join("***"));
+    # A text the reader cut at its cap may end inside a secret: an end that starts one goes too.
+    def cutend($cut): if $cut | not then . else reduce $secrets[] as $s (.; . as $t
+      | ([range(4; $s | length) | select(. as $k | $t | endswith($s[:$k]))] | max) as $k
+      | if $k then $t[:-$k] + "***" else $t end) end;
+    ($r[0] | if (.tests.failures | type) == "array"
+      then .tests.failures |= map(if type == "object"
+        then with_entries(if .value | type == "string"
+          then (if .key == "details" then 4000 else 1000 end) as $cap
+            | .value |= ((length >= $cap) as $cut | redact | cutend($cut)) else . end) else . end)
+      else . end) as $results
+    | ($log | redact)
     | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
     | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
        log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
-       results: (if $drop then null else $r[0] end)}'
+       results: (if $drop then null else $results end)}'
 }
 
 docker_host

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="4" time="0.202" timestamp="2026-11-13T00:00:00" hostname="runner"><testcase classname="tests.test_billing" name="test_signs_in" time="0.001" /><testcase classname="tests.test_billing" name="test_charges_the_card" time="0.000"><failure message="assert 402 == 200">def test_charges_the_card():
+        status = 402
+&gt;       assert status == 200
+E       assert 402 == 200
+
+tests/test_billing.py:10: AssertionError</failure></testcase><testcase classname="tests.test_billing" name="test_refuses_a_large_charge" time="0.000"><failure message="ValueError: card declined: amount over limit">def test_refuses_a_large_charge():
+&gt;       assert charge(500) == 200
+               ^^^^^^^^^^^
+
+tests/test_billing.py:14: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+amount = 500
+
+    def charge(amount):
+        if amount &gt; 100:
+&gt;           raise ValueError("card declined: amount over limit")
+E           ValueError: card declined: amount over limit
+
+src/billing.py:3: ValueError</failure></testcase><testcase classname="tests.test_billing.TestRefunds" name="test_refunds_the_charge" time="0.001"><failure message="AssertionError: assert {'refunded': False} == {'refunded': True}&#10;  &#10;  Differing items:&#10;  {'refunded': False} != {'refunded': True}&#10;  Use -v to get more diff">self = &lt;tests.test_billing.TestRefunds object at 0x105b39460&gt;
+
+    def test_refunds_the_charge(self):
+&gt;       assert {"refunded": False} == {"refunded": True}
+E       AssertionError: assert {'refunded': False} == {'refunded': True}
+E         
+E         Differing items:
+E         {'refunded': False} != {'refunded': True}
+E         Use -v to get more diff
+
+tests/test_billing.py:19: AssertionError</failure></testcase></testsuite></testsuites>

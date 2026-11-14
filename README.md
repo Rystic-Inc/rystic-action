@@ -73,6 +73,7 @@ The action logs Docker in with the user `token` or `license` to match, and gives
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
+| `test-results` | no | | The JUnit XML reports your tests write, as globs or directories relative to `working-directory`, separated by spaces, such as `reports/*.xml`. Only reports written while the tests ran count. The results then name each failing test with its file and line; see [The tests](#the-tests). Needs `python3` on the runner. |
 | `post-results` | no | `false` | Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a `Shipyard` check and a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
@@ -108,17 +109,42 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
     "truncated": false
   },
   "outcome": "failed",
-  "failing_step": "run"
+  "failing_step": "run",
+  "tests": {
+    "total": 7, "passed": 5, "failed": 2, "skipped": 0,
+    "failures": [
+      {"name": "test_charges_the_card", "suite": "tests.test_billing", "file": "tests/test_billing.py", "line": 42,
+       "message": "assert 402 == 200", "details": "...", "seconds": 0.12}
+    ],
+    "more_failures": 0, "unreadable": 0
+  }
 }
 ```
 
 - `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
+- `tests` is there only with `test-results`; see [The tests](#the-tests).
 - A reader ignores keys it does not know, and refuses another `schema`.
+
+### The tests
+
+With `test-results`, the action reads the JUnit XML reports your tests wrote and adds `tests` to the results: how many tests ran, passed, failed and were skipped, and for each failing test (the first 30; `more_failures` counts the rest) its name, its class or suite, its error message and details, its time, and the file and line it failed at. `file` is a path in the repository and `line` a line of it, or `null` when the report does not tell: the line of the test's own file in the failure's stack, else the report's `file` and `line`. `unreadable` counts the reports that are not JUnit XML.
+
+Most test runners write JUnit XML with an option:
+
+| Runner | Option |
+|---|---|
+| pytest | `pytest --junitxml=reports/pytest.xml` |
+| Jest | `jest --reporters=default --reporters=jest-junit`, with the `jest-junit` package; it writes `junit.xml` |
+| Vitest | `vitest run --reporter=default --reporter=junit --outputFile.junit=reports/vitest.xml` |
+| Go | `go test -v ./... 2>&1 \| go-junit-report -set-exit-code > reports/go.xml` |
+| Maven, Gradle | already writes `target/surefire-reports/*.xml` or `build/test-results/test/*.xml` |
+
+When the tests run in a container, as `rystic compose --frozen run` runs them, write the reports to a directory the container mounts from the runner, so the action can read them.
 
 ## A check and a comment from Shipyard
 
-With the Shipyard GitHub App installed on the repository, `post-results: true` has the action send each run's results to the App, which posts a check named `Shipyard` on the commit and keeps one comment on the pull request, updated on each run. The check shows whether the run passed, the step that failed, the end of the test output when the run did not pass, and the services your app reached that no simulator answered. The comment shows the steps and links to the check.
+With the Shipyard GitHub App installed on the repository, `post-results: true` has the action send each run's results to the App, which posts a check named `Shipyard` on the commit and keeps one comment on the pull request, updated on each run. The check shows whether the run passed, the step that failed, each failing test with a link to its file and line when `test-results` names the reports, the end of the test output when the run did not pass, and the services your app reached that no simulator answered. The comment shows the steps and the failing tests, and links to the check.
 
 The action proves which repository and run it comes from with the job's GitHub OIDC token, so the workflow needs no extra secret, only this permission:
 
@@ -130,7 +156,7 @@ permissions:
 
 It sends the outcome, the failing step, the run's length, up to the last 65,536 characters of the test command's output and `results.json` (left out when the upload would pass 1 MB). The test command's output then also goes to a file, with stderr joined to stdout. A post that fails is a warning in the log and never fails the job. Pull requests from forks get no OIDC token, and runs started by `pull_request_target` or `workflow_run` are refused, so neither gets a check.
 
-GitHub masks secrets in the job's log, but not in the copy the action sends. Before sending, the action replaces with `***` each value of 8 or more characters, and each non-blank line of one, as printed or trimmed, of 8 or more characters, held by an environment variable whose name has `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `LICENSE`, `AUTH`, `COOKIE` or `SESSION` in it. A secret under another name stays as printed, so the check shows the end of the test output only for private and internal repositories. On a public repository it links to the job's log instead.
+GitHub masks secrets in the job's log, but not in the copy the action sends. Before sending, the action replaces in the test output and in each failing test's text with `***` each value of 8 or more characters, and each non-blank line of one, as printed or trimmed, of 8 or more characters, held by an environment variable whose name has `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `LICENSE`, `AUTH`, `COOKIE` or `SESSION` in it. A secret under another name stays as printed, so the check shows the end of the test output and the failing tests' errors only for private and internal repositories. On a public repository it names each failing test and its file and line, and links to the job's log for the rest.
 
 Every job of a run that posts updates the same check, and the check keeps the worst outcome among them, so a passing matrix leg never hides a failing one. Two workflows that both post on one commit each get a `Shipyard` check, and GitHub shows the later one.
 

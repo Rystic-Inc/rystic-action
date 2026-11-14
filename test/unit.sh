@@ -434,6 +434,104 @@ assert "report-stack: outcome failed at run" jq -e '.schema == 1 and .simulators
   "$WORK/state-report-stack-state/results.json"
 assert "report-stack: no summary without GITHUB_STEP_SUMMARY, and no error" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
 
+# --- the test reports: each failing test's name, file and line ---------------------
+# The reports under test/fixture/junit are what pytest, Jest, Vitest and
+# go-junit-report wrote for the app beside them, on a runner at /home/runner/work/app/app.
+JREPO=$WORK/junit-repo
+cp -R "$ROOT/test/fixture/junit/app" "$JREPO"
+git -C "$JREPO" init -q && git -C "$JREPO" add -A
+mkdir -p "$JREPO/reports"
+READER=$ROOT/scripts/test-results.py
+# junit NAME FIXTURE JQ: the reader, given only FIXTURE, prints JSON JQ holds true of.
+junit() {
+  rm -f "$JREPO"/reports/*
+  cp "$ROOT/test/fixture/junit/$2" "$JREPO/reports/"
+  out=$(python3 "$READER" "$JREPO" "$JREPO" 0 'reports/*.xml' 2>&1)
+  rc=$?
+  assert "$1" jq -e "$3" <<<"$out"
+}
+# read_reports ARGS...: the reader's JSON for the reports in $JREPO named by ARGS.
+read_reports() { out=$(python3 "$READER" "$JREPO" "$JREPO" 0 "$@" 2>&1); rc=$?; printf '%s' "$out"; }
+junit junit-pytest pytest.xml '.total == 4 and .passed == 1 and .failed == 3 and .skipped == 0 and .unreadable == 0'
+junit junit-pytest-assert pytest.xml '.failures[0] | .name == "test_charges_the_card" and .file == "tests/test_billing.py" and .line == 10 and .message == "assert 402 == 200"'
+junit junit-pytest-in-test-file pytest.xml '.failures[1] | .name == "test_refuses_a_large_charge" and .file == "tests/test_billing.py" and .line == 14 and (.details | contains("card declined"))'
+junit junit-pytest-class pytest.xml '.failures[2] | .name == "test_refunds_the_charge" and .suite == "tests.test_billing.TestRefunds" and .file == "tests/test_billing.py" and .line == 19'
+junit junit-pytest-xunit1 pytest-xunit1.xml '[.failures[] | "\(.file):\(.line)"] == ["tests/test_billing.py:10", "tests/test_billing.py:14", "tests/test_billing.py:19"]'
+junit junit-jest jest.xml '.total == 2 and .failed == 1 and (.failures[0] | .name == "billing charges the card" and .file == "src/billing.test.js" and .line == 8 and (.message | startswith("Error: expect(received)")))'
+junit junit-jest-file jest-file.xml '.failures[0] | .file == "src/billing.test.js" and .line == 8'
+junit junit-vitest vitest.xml '.failures[0] | .name == "charges the card" and .file == "vt/billing.spec.ts" and .line == 8 and (.seconds | type == "number")'
+junit junit-go go.xml '.total == 2 and (.failures[0] | .name == "TestCharge" and .file == "billing/charge_test.go" and .line == 7)'
+rm -f "$JREPO"/reports/*
+# A report from before the tests started is an earlier run's.
+cp "$ROOT/test/fixture/junit/go.xml" "$JREPO/reports/"
+touch -t 200001010000 "$JREPO/reports/go.xml"
+assert "junit-stale: an older report is not read" [ "$(python3 "$READER" "$JREPO" "$JREPO" 1000000000 'reports/*.xml')" = null ]
+assert "junit-none: no report is null" [ "$(read_reports 'nothing/*.xml')" = null ]
+assert "junit-dir: a directory reads its .xml files" jq -e '.total == 2' <<<"$(read_reports reports)"
+assert "junit-twice: one report named twice is read once" jq -e '.total == 2' <<<"$(read_reports reports './reports/*.xml')"
+printf '<testsuite><testcase name="a"><failure' >"$JREPO/reports/broken.xml"
+assert "junit-broken: an unreadable report is counted, the others read" jq -e '.unreadable == 1 and .total == 2' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
+# A path outside the repository, or one in two places, is no file.
+printf '<testsuite><testcase name="t" classname="x"><failure message="m">at /elsewhere/lib.js:3:1</failure></testcase><testcase name="u" classname="y"><failure>billing.py:2: boom</failure></testcase></testsuite>' >"$JREPO/reports/odd.xml"
+mkdir -p "$JREPO/other" && cp "$JREPO/src/billing.py" "$JREPO/other/" && git -C "$JREPO" add other
+assert "junit-unlocated: no file it cannot find, or cannot tell apart" \
+  jq -e '[.failures[] | [.file, .line]] == [[null, null], [null, null]]' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
+# A file attribute under internal/ or /usr/src/app is the test's own; a stack frame under /usr/lib is not.
+mkdir -p "$JREPO/internal/pay" && printf 'x\n' >"$JREPO/internal/pay/pay_test.py" && git -C "$JREPO" add internal
+mkdir -p "$JREPO/pkg" && printf 'x\n' >"$JREPO/pkg/panic.go" && git -C "$JREPO" add pkg
+mkdir -p "$JREPO/gems/billing" && printf 'x\n' >"$JREPO/gems/billing/charge_test.rb" && git -C "$JREPO" add gems
+printf '<testsuite><testcase name="g"><failure>/usr/local/go/src/runtime/panic.go:770</failure></testcase><testcase name="r"><failure>/usr/src/app/gems/billing/charge_test.rb:12</failure></testcase></testsuite>' >"$JREPO/reports/go-runtime.xml"
+assert "junit-toolchain: a Go toolchain frame is no file, the app's own gems/ is" \
+  jq -e '[.failures[].file] == [null, "gems/billing/charge_test.rb"]' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
+printf '<testsuite><testcase name="a" file="internal/pay/pay_test.py"><failure message="m"/></testcase><testcase name="b" file="/usr/src/app/tests/test_billing.py"><failure message="m"/></testcase><testcase name="c"><failure>File "/usr/lib/python3.12/src/billing.test.js", line 3</failure></testcase></testsuite>' >"$JREPO/reports/paths.xml"
+assert "junit-paths: the test's own file under internal/ and /usr/src/app, no stdlib frame" \
+  jq -e '[.failures[].file] == ["internal/pay/pay_test.py", "tests/test_billing.py", null]' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
+python3 -c 'print("<testsuite>" + "".join(f"<testcase name=\"t{i}\"><failure message=\"m\"/></testcase>" for i in range(40)) + "</testsuite>")' >"$JREPO/reports/many.xml"
+assert "junit-many: keeps 30 failures and counts the rest" \
+  jq -e '.failed == 40 and (.failures | length) == 30 and .more_failures == 10' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
+# A long run of text with no break in a failure reads in seconds, not hours.
+python3 -c 'print("<testsuite><testcase name=\"t\"><failure>" + "a" * 300000 + "</failure></testcase></testsuite>")' >"$JREPO/reports/long.xml"
+started=$(date +%s)
+assert "junit-long-token: read" jq -e '.failed == 1' <<<"$(read_reports 'reports/*.xml')"
+assert "junit-long-token: within seconds" [ $(($(date +%s) - started)) -lt 10 ]
+rm -f "$JREPO"/reports/*
+# An odd attribute loses only its own field, and a long name is cut.
+python3 -c 'print("<testsuite><testcase name=\"n" + "x" * 5000 + "\" line=\"²\" file=\"src/billing.py\" time=\"NaN\"><failure message=\"m\"/></testcase><testcase name=\"b\" time=\"1e999\"><failure/></testcase></testsuite>")' >"$JREPO/reports/odd.xml"
+read_reports 'reports/*.xml' >/dev/null
+assert "junit-odd-attrs: each case kept, as valid JSON" jq -e '.failed == 2 and ([.failures[].seconds] == [null, null]) and .failures[0].line == null' <<<"$out"
+assert "junit-odd-attrs: a long name is cut" jq -e '(.failures[0].name | length) <= 1000' <<<"$out"
+rm -f "$JREPO"/reports/*
+
+# The report step adds the tests to results.json; a report from before the
+# tests started is left out.
+touch "$JREPO/rystic.yaml"
+expect_ok junit-check "$L" "$STACK" INPUT_TEST_RESULTS='reports/*.xml' INPUT_WORKING_DIRECTORY="$JREPO"
+printf '%s' 0 >"$WORK/state-junit-check/vars/test_started"
+cp "$ROOT/test/fixture/junit/pytest.xml" "$JREPO/reports/"
+SUB='report' STATE_OF=junit-check run_case junit-report "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "junit-report: passes" [ "$rc" = 0 ]
+assert "junit-report: the tests are in results.json" \
+  jq -e '.outcome == "failed" and .tests.failed == 3 and .tests.failures[0].file == "tests/test_billing.py"' "$WORK/state-junit-check/results.json"
+# Thirty long failures make more JSON than one argument may hold on Linux.
+rm -f "$JREPO"/reports/*
+python3 -c 'print("<testsuite>" + "".join(f"<testcase name=\"t{i}\"><failure>" + "\u00e9" * 4500 + "</failure></testcase>" for i in range(30)) + "</testsuite>")' >"$JREPO/reports/big.xml"
+SUB='report' STATE_OF=junit-check run_case junit-report-big "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "junit-report-big: passes" [ "$rc" = 0 ]
+assert "junit-report-big: all thirty in results.json" jq -e '.tests.failed == 30' "$WORK/state-junit-check/results.json"
+printf '%s' 4000000000 >"$WORK/state-junit-check/vars/test_started"
+SUB='report' STATE_OF=junit-check run_case junit-report-stale "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "junit-report-stale: no tests from before the run" jq -e 'has("tests") | not' "$WORK/state-junit-check/results.json"
+assert "junit-report-stale: and says so" grep -qF 'no test report matched reports/*.xml' <<<"$out"
+rm -f "$WORK/state-junit-check/vars/test_started"
+SUB='test' STATE_OF=junit-check run_case junit-test INPUT_RUN=
+assert "junit-test: test notes when the tests started" grep -qE '^[0-9]+$' "$WORK/state-junit-check/vars/test_started"
+rm -f "$JREPO"/reports/*
+
 # --- the app's wait ---------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 PORT=$(free_port)
@@ -595,6 +693,14 @@ printf 'got     pass12\n' | test_log
 post_case post-redacts-indented 200 '{"check_run_url":"u"}' "${OIDC[@]}" X_SECRET=$'first-line-long\n    pass12'
 assert "post-redacts-indented: redacted with its indent" jq -e '.log_tail == "got ***\n"' "$WORK/shipyard-body"
 test_log <"$WORK/post-test.log"
+# A failing test's message and details lose the same secrets, and one the reader cut short.
+cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
+jq '. + {tests: {total: 1, failed: 1, failures: [{name: "test_with_sk_live", message: "got sk_live_abcdef123456", details: ("at x\nsk_live_abcdef123456\n" + ("y" * 3970) + "end sk_live_abc")}]}}' \
+  "$WORK/results.keep" >"$WORK/state-post-check/results.json"
+post_case post-redacts-tests 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_abcdef123456
+assert "post-redacts-tests: in the message and details, and a cut end" \
+  jq -e '.results.tests.failures[0] | .message == "got ***" and (.details | startswith("at x\n***\n") and endswith("end ***")) and .name == "test_with_sk_live"' "$WORK/shipyard-body"
+cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
 
 # Only the end of a long test log goes, and a results file too large to send is left out.
 seq 1 200000 | test_log
