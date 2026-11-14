@@ -315,8 +315,8 @@ cmd_login() {
 # exchange_key: trades the job's OIDC token at EXCHANGE_URL for a short-lived
 # API key, masks it, and saves it for login and up. A refusal fails with the
 # exchange's own message. A 429 is asked once more after its Retry-After, at
-# most EXCHANGE_MAX_WAIT seconds; a 503 or no answer twice more, 2 and 4
-# seconds apart. Neither token is ever printed.
+# most EXCHANGE_MAX_WAIT seconds; a 502, 503, 504 or no answer twice more, 2
+# and 4 seconds apart. Neither token is ever printed.
 exchange_key() {
   local oidc status attempt=0 wait error message link key
   local answer=$STATE/exchange-answer.json headers=$STATE/exchange-headers
@@ -343,7 +343,7 @@ exchange_key() {
       sleep "$((10#$wait))"
       continue
     fi
-    if [[ $status =~ ^(503|000)$ ]] && [ "$attempt" -lt 3 ]; then
+    if [[ $status =~ ^(50[234]|000)$ ]] && [ "$attempt" -lt 3 ]; then
       note "the exchange did not answer (HTTP $status): asking again in $((2 * attempt)) s"
       sleep "$((2 * attempt))"
       continue
@@ -362,16 +362,22 @@ exchange_key() {
     note "traded the job's OIDC token for a Rystic key $(one_line "$message")"
     return
   fi
-  error=$(jq -r '.error // empty | strings' "$answer" 2>/dev/null) || error=''
+  # The code alone, so no text of the answer's starts a line of the log.
+  error=$(jq -r '.error // empty | strings | select(test("^[a-z_]{1,64}$"))' "$answer" 2>/dev/null) || error=''
   message=$(jq -r '.message // empty | strings' "$answer" 2>/dev/null) || message=''
   link=$(jq -r '.link_url // empty | strings' "$answer" 2>/dev/null) || link=''
   rm -f "$answer"
   case $status in
     000) die "could not reach $EXCHANGE_URL to trade the job's OIDC token for a key. Try the run again, or set a license or token." ;;
     404) die "the exchange at $EXCHANGE_URL is not available (HTTP 404). Set a license or token." ;;
-    503) message=${message:-"the exchange is unavailable. Try the run again, or set a license or token."} ;;
+    5??) die "the exchange at $EXCHANGE_URL failed (HTTP $status): $(one_line "${message:-the exchange is unavailable. Try the run again, or set a license or token.}")" ;;
   esac
-  [ "$error" != not_linked ] || message="$message Link the installation at ${link:-https://www.rystic.ai/github/connect}"
+  local owner=${GITHUB_REPOSITORY_OWNER:-} org_settings=''
+  [[ ! $owner =~ ^[A-Za-z0-9-]+$ ]] || org_settings=", or for an organization at https://github.com/organizations/$owner/settings/installations"
+  case $error in
+    not_linked) message="$message Link the installation at ${link:-https://www.rystic.ai/github/connect}" ;;
+    repo_not_installed) message="$message Add the repository to the Shipyard installation at https://github.com/settings/installations$org_settings." ;;
+  esac
   die "the exchange at $EXCHANGE_URL refused the job's OIDC token (HTTP $status${error:+ $error}): $(one_line "${message:-no message}")"
 }
 
@@ -379,6 +385,7 @@ cmd_up() {
   local file project timeout secret
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   secret=$(credential_secret)
+  rm -f "$STATE/vars/exchanged_key"
   # Only one: a simulator built for an API key refuses to start beside a license.
   unset RYSTIC_LICENSE RYSTIC_TOKEN RYSTIC_TOKEN_FILE
   if [ "$(credential_user)" = token ]; then

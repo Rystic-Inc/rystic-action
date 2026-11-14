@@ -645,7 +645,7 @@ fi
 # --- trading the job's OIDC token for a key, with neither license nor token set ----------
 # A fake GitHub OIDC endpoint and exchange. The exchange answers each POST with
 # the next line of $WORK/exchange-script, "STATUS RETRY-AFTER BODY" (- for no
-# Retry-After), and records the Authorization of each in $WORK/exchange-auth.
+# Retry-After, _ for a space in one), and records the Authorization of each in $WORK/exchange-auth.
 cat >"$WORK/fake-exchange.py" <<'PY'
 import base64, json, sys, http.server, socketserver, urllib.parse
 work = sys.argv[2]
@@ -669,7 +669,7 @@ class H(http.server.BaseHTTPRequestHandler):
         line, rest = lines[0], [l for l in lines[1:] if l]
         open(work + "/exchange-script", "w").write("\n".join(rest) + ("\n" if rest else ""))
         status, retry, body = line.split(" ", 2)
-        self.answer(int(status), body.encode(), [] if retry == "-" else [("Retry-After", retry)])
+        self.answer(int(status), body.encode(), [] if retry == "-" else [("Retry-After", retry.replace("_", " "))])
 socketserver.TCPServer.allow_reuse_address = True
 socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
@@ -682,6 +682,10 @@ EX_OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$EXCHANGE_PORT/token?api
   RYSTIC_EXCHANGE_URL="http://127.0.0.1:$EXCHANGE_PORT/api/github/exchange")
 EX_JWT=ex-oidc-header.ex-oidc-claims.ex-oidc-signature
 EX_KEY=rys_EXCHANGEDkeyEXCHANGEDkeyEXCHANGEDkey0123456
+# A sleep that records how long it was asked to wait, in $WORK/sleeps, and returns at once.
+mkdir -p "$WORK/sleepbin"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >>"$FAKE_DOCKER_OUT/sleeps"' >"$WORK/sleepbin/sleep"
+chmod +x "$WORK/sleepbin/sleep"
 # exchange_case NAME SCRIPT VAR=VALUE...: runs login after a check with
 # neither credential, the exchange answering SCRIPT's lines in turn.
 exchange_case() {
@@ -689,10 +693,11 @@ exchange_case() {
   shift 2
   printf '%s\n' "$script" >"$WORK/exchange-script"
   printf '%s' "${OIDC_EMPTY:-0}" >"$WORK/exchange-oidc-empty"
-  rm -f "$WORK/exchange-auth" "$WORK/exchange-oidc-request" "$WORK/stdin" "$WORK/login-args"
+  rm -f "$WORK/exchange-auth" "$WORK/exchange-oidc-request" "$WORK/stdin" "$WORK/login-args" "$WORK/sleeps"
   run_case "$name-check" "$STACK" "${EX_OIDC[@]}"
-  STATE_OF=$name-check SUB='login' run_case "$name" "${EX_OIDC[@]}" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" "$@"
+  STATE_OF=$name-check SUB='login' run_case "$name" "${EX_OIDC[@]}" PATH="$WORK/sleepbin:$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" "$@"
 }
+sleeps() { if [ -f "$WORK/sleeps" ]; then tr '\n' ' ' <"$WORK/sleeps" | sed 's/ $//'; fi; }
 posts() { if [ -f "$WORK/exchange-auth" ]; then wc -l <"$WORK/exchange-auth" | tr -d ' '; else echo 0; fi; }
 
 # With neither credential and no OIDC token, check says both ways to fix it.
@@ -724,8 +729,10 @@ assert "exchange-ok: the key file is the user's alone" bash -c '[ "$(ls -l "$1" 
 STATE_OF=exchange-ok-check SUB='up' run_case exchange-up RYSTIC_LICENSE=from-the-runner PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
 assert "exchange-up: passes" [ "$rc" = 0 ]
 assert "exchange-up: the stack gets the key as RYSTIC_TOKEN" grep -qx "license=unset token=$EX_KEY token_file=unset" "$WORK/up-env"
-STATE_OF=exchange-ok-check SUB='down' run_case exchange-down PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
-assert "exchange-down: removes the key" [ ! -e "$WORK/state-exchange-ok-check/vars/exchanged_key" ]
+assert "exchange-up: removes the key, which nothing after it reads" [ ! -e "$WORK/state-exchange-ok-check/vars/exchanged_key" ]
+exchange_case exchange-down-state "200 - {\"token\":\"$EX_KEY\"}"
+STATE_OF=exchange-down-state-check SUB='down' run_case exchange-down PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "exchange-down: removes the key an up never took" [ ! -e "$WORK/state-exchange-down-state-check/vars/exchanged_key" ]
 
 # A credential set as an input or in the environment wins, and nothing is exchanged.
 for case in "token-input:INPUT_TOKEN=$FAKE_TOKEN:token" "license-input:INPUT_LICENSE=$FAKE_LICENSE:license" \
@@ -759,6 +766,13 @@ assert "exchange-not-linked: prints the link URL" grep -qF 'https://www.rystic.a
 assert "exchange-not-linked: logs nothing in" [ ! -e "$WORK/login-args" ]
 assert "exchange-not-linked: saves no key" [ ! -e "$WORK/state-exchange-not-linked-check/vars/exchanged_key" ]
 never_echoes "exchange-not-linked: OIDC token" "$EX_JWT"
+# A repository the installation does not cover is added to it in GitHub's settings.
+exchange_case exchange-repo-not-installed '403 - {"error":"repo_not_installed","message":"Shipyard is not installed on acme/web."}' GITHUB_REPOSITORY_OWNER=acme
+assert "exchange-repo-not-installed: fails" [ "$rc" != 0 ]
+assert "exchange-repo-not-installed: prints the message" grep -qF 'Shipyard is not installed on acme/web.' <<<"$out"
+assert "exchange-repo-not-installed: says where to add the repository" grep -qF 'https://github.com/settings/installations' <<<"$out"
+assert "exchange-repo-not-installed: and for the organization" grep -qF 'https://github.com/organizations/acme/settings/installations' <<<"$out"
+assert "exchange-repo-not-installed: asks once" [ "$(posts)" = 1 ]
 for case in '401:invalid_token:The token is expired.' '403:event_refused:Runs started by workflow_run cannot use Rystic.' \
   '403:installation_suspended:The Shipyard installation is suspended.' '402:plan:Your plan does not include CI use.' \
   '400:bad_request:The request had no token.'; do
@@ -768,14 +782,32 @@ for case in '401:invalid_token:The token is expired.' '403:event_refused:Runs st
   assert "exchange-$code: prints the message" grep -qF "$msg" <<<"$out"
   assert "exchange-$code: asks once" [ "$(posts)" = 1 ]
 done
-exchange_case exchange-message-lines '403 - {"error":"plan","message":"line one\n::error::injected"}'
-assert "exchange-message-lines: keeps the message on the error's line" bash -c '! grep -q "^::error::injected" <<<"$1"' _ "$out"
+# No text the exchange sends starts a line of its own, where the runner would read it as a command.
+for field in error message link_url; do
+  exchange_case "exchange-lines-$field" "403 - $(jq -cn --arg f "$field" '{error: "not_linked", message: "m", link_url: "https://x"} + {($f): "one\n::warning::injected"}')"
+  assert "exchange-lines-$field: fails" [ "$rc" != 0 ]
+  assert "exchange-lines-$field: starts no line" bash -c '! grep -q "^::warning::injected" <<<"$1"' _ "$out"
+done
+for field in org expires_at; do
+  exchange_case "exchange-lines-$field" "200 - $(jq -cn --arg k "$EX_KEY" --arg f "$field" '{token: $k} + {($f): "one\n::warning::injected"}')"
+  assert "exchange-lines-$field: passes" [ "$rc" = 0 ]
+  assert "exchange-lines-$field: starts no line" bash -c '! grep -q "^::warning::injected" <<<"$1"' _ "$out"
+done
 
 # 429 waits Retry-After and asks once more; 503 asks again after a short wait.
 exchange_case exchange-429-then-ok "429 1 {\"error\":\"rate_limited\",\"message\":\"Slow down.\"}
 200 - {\"token\":\"$EX_KEY\"}"
 assert "exchange-429-then-ok: passes" [ "$rc" = 0 ]
 assert "exchange-429-then-ok: asked twice" [ "$(posts)" = 2 ]
+assert "exchange-429-then-ok: after Retry-After" [ "$(sleeps)" = 1 ]
+# Retry-After as seconds, missing, past the 30 s cap, a date, or too long to read.
+for case in '0:0' '-:5' '999:30' 'Wed,_21_Oct_2015_07:28:00_GMT:30' '99999999999999999999:30'; do
+  retry=${case%:*} want=${case##*:}
+  retry=${retry//_/ }
+  exchange_case "exchange-retry-after-$want" "429 ${retry// /_} {\"error\":\"rate_limited\"}
+200 - {\"token\":\"$EX_KEY\"}"
+  assert "exchange-retry-after ${retry}: waits $want s" bash -c '[ "$1" = 0 ] && [ "$2" = "$3" ]' _ "$rc" "$(sleeps)" "$want"
+done
 exchange_case exchange-429-twice '429 1 {"error":"rate_limited","message":"Too many exchanges for this installation."}
 429 1 {"error":"rate_limited","message":"Too many exchanges for this installation."}
 200 - {}'
@@ -786,13 +818,19 @@ exchange_case exchange-503-then-ok "503 - {\"error\":\"unavailable\"}
 200 - {\"token\":\"$EX_KEY\"}"
 assert "exchange-503-then-ok: passes" [ "$rc" = 0 ]
 assert "exchange-503-then-ok: asked twice" [ "$(posts)" = 2 ]
+exchange_case exchange-502-then-ok "502 - <html>Bad Gateway</html>
+504 - <html>Gateway Timeout</html>
+200 - {\"token\":\"$EX_KEY\"}"
+assert "exchange-502-then-ok: a proxy's 502 and 504 are asked again too" bash -c '[ "$1" = 0 ] && [ "$2" = 3 ]' _ "$rc" "$(posts)"
 exchange_case exchange-503 '503 - {"error":"unavailable"}
 503 - {"error":"unavailable"}
 503 - {"error":"unavailable"}
 200 - {}'
 assert "exchange-503: fails" [ "$rc" != 0 ]
 assert "exchange-503: asked three times" [ "$(posts)" = 3 ]
-assert "exchange-503: says it is unavailable" grep -qF 'unavailable' <<<"$out"
+assert "exchange-503: waits 2 s, then 4 s" [ "$(sleeps)" = "2 4" ]
+assert "exchange-503: says to try again" grep -qF 'the exchange is unavailable. Try the run again' <<<"$out"
+assert "exchange-503: calls it no refusal" bash -c '! grep -q refused <<<"$1"' _ "$out"
 exchange_case exchange-404 '404 - Not Found'
 assert "exchange-404: fails" [ "$rc" != 0 ]
 assert "exchange-404: names the status" grep -qF 'HTTP 404' <<<"$out"
@@ -804,6 +842,7 @@ assert "exchange-no-key: masks nothing short" no_short_masks
 exchange_case exchange-unreachable '200 - {}' RYSTIC_EXCHANGE_URL="http://127.0.0.1:$CLOSED/api/github/exchange"
 assert "exchange-unreachable: fails" [ "$rc" != 0 ]
 assert "exchange-unreachable: says it could not reach it" grep -qF "could not reach http://127.0.0.1:$CLOSED/api/github/exchange" <<<"$out"
+assert "exchange-unreachable: asked three times" [ "$(sleeps)" = "2 4" ]
 OIDC_EMPTY=1 exchange_case exchange-no-oidc "200 - {\"token\":\"$EX_KEY\"}"
 assert "exchange-no-oidc: fails" [ "$rc" != 0 ]
 assert "exchange-no-oidc: says GitHub gave no token" grep -qF 'GitHub gave the job no OIDC token' <<<"$out"
