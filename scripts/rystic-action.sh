@@ -387,7 +387,8 @@ cmd_up() {
   local file project timeout secret
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   secret=$(credential_secret)
-  rm -f "$STATE/vars/exchanged_key"
+  # Post, which runs last, needs the key to leave it out of what it sends.
+  [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
   # Only one: a simulator built for an API key refuses to start beside a license.
   unset RYSTIC_LICENSE RYSTIC_TOKEN RYSTIC_TOKEN_FILE
   if [ "$(credential_user)" = token ]; then
@@ -582,7 +583,7 @@ cmd_down() {
   fi
   if command -v docker >/dev/null && [ -d "$DOCKER_CONFIG" ]; then docker logout "$REGISTRY" >/dev/null 2>&1 || true; fi
   rm -rf "$DOCKER_CONFIG"
-  rm -f "$STATE/vars/exchanged_key"
+  [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
 }
 
 # cmd_report: the outcome (passed, failed or cancelled) and the first step of
@@ -706,6 +707,17 @@ cmd_post() {
   [ "$(input POST_RESULTS)" = true ] || return 0
   local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
   local tok status started duration=null bytes
+  # The credential in each form check masks, under names post_payload leaves
+  # out; the exchanged key goes from disk once read.
+  local lic=''
+  RYSTIC_ACTION_EXCHANGED_TOKEN=$(state_get exchanged_key)
+  rm -f "$STATE/vars/exchanged_key"
+  RYSTIC_ACTION_TOKEN=$(token)
+  RYSTIC_ACTION_LICENSE_RAW=$(license_raw | tr -d '[:space:]')
+  lic=$(license_json "$(license_raw)") || lic=''
+  RYSTIC_ACTION_LICENSE=$lic
+  RYSTIC_ACTION_LICENSE_FIELDS=$( [ -z "$lic" ] || jq -r '.payload, .signature' <<<"$lic")
+  export RYSTIC_ACTION_EXCHANGED_TOKEN RYSTIC_ACTION_TOKEN RYSTIC_ACTION_LICENSE_RAW RYSTIC_ACTION_LICENSE RYSTIC_ACTION_LICENSE_FIELDS
   if ! has_oidc; then
     echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
     return 0

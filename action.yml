@@ -155,3 +155,6 @@ runs:
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" post'
+      env:
+        INPUT_LICENSE: ${{ inputs.license }}
+        INPUT_TOKEN: ${{ inputs.token }}

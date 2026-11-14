@@ -859,6 +859,42 @@ OIDC_EMPTY=1 exchange_case exchange-no-oidc "200 - {\"token\":\"$EX_KEY\"}"
 assert "exchange-no-oidc: fails" [ "$rc" != 0 ]
 assert "exchange-no-oidc: says GitHub gave no token" grep -qF 'GitHub gave the job no OIDC token' <<<"$out"
 assert "exchange-no-oidc: exchanges nothing" [ "$(posts)" = 0 ]
+# The copy of the test's output post sends never holds the credential: the
+# exchanged key, the token input, or the license in any form check masks.
+# post_flow NAME CHECK-VARS... -- STEP-VARS...: check, login, up, test, down,
+# report and post in one state, then the body Shipyard got is $WORK/shipyard-body.
+post_flow() {
+  local name=$1 check=() step=()
+  shift
+  while [ "$1" != -- ]; do check+=("$1"); shift; done
+  shift
+  step=("$@")
+  printf '%s' 200 >"$WORK/shipyard-status"
+  printf '%s' '{"check_run_url":"u"}' >"$WORK/shipyard-answer"
+  rm -f "$WORK/shipyard-body"
+  run_case "$name" "$STACK" INPUT_POST_RESULTS=true "${check[@]}"
+  local sub
+  for sub in login up test down; do
+    STATE_OF=$name SUB=$sub run_case "$name-$sub" PATH="$WORK/sleepbin:$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" INPUT_RUN= "${step[@]}"
+  done
+  STATE_OF=$name SUB='report' run_case "$name-report" "${OK_STEPS[@]}" OUTCOME_RUN=success
+  STATE_OF=$name SUB='post' run_case "$name-post" "${OIDC[@]}" "${step[@]}"
+}
+printf '%s\n' "200 - {\"token\":\"$EX_KEY\"}" >"$WORK/exchange-script"
+printf 0 >"$WORK/exchange-oidc-empty"
+post_flow redact-exchanged INPUT_RUN="echo \"calling with $EX_KEY now\"" "${EX_OIDC[@]}" -- "${EX_OIDC[@]}"
+assert "redact-exchanged: posted" [ -f "$WORK/shipyard-body" ]
+assert "redact-exchanged: the key is not sent" jq -e --arg k "$EX_KEY" '(.log_tail | contains($k) | not) and (.log_tail | contains("calling with *** now"))' "$WORK/shipyard-body"
+assert "redact-exchanged: post removes the key" [ ! -e "$WORK/state-redact-exchanged/vars/exchanged_key" ]
+post_flow redact-token INPUT_RUN="echo \"calling with $FAKE_TOKEN now\"" INPUT_TOKEN="$FAKE_TOKEN" -- INPUT_TOKEN="$FAKE_TOKEN"
+assert "redact-token: the token input is not sent" jq -e --arg k "$FAKE_TOKEN" '(.log_tail | contains($k) | not) and (.log_tail | contains("calling with *** now"))' "$WORK/shipyard-body"
+post_flow redact-license INPUT_RUN="echo 'license $FAKE_LICENSE sig c2lnbmF0dXJlLXNlY3JldA b64 $FAKE_LICENSE_B64'" INPUT_LICENSE="$WRAPPED_B64" -- INPUT_LICENSE="$WRAPPED_B64"
+assert "redact-license: no form of the license input is sent" jq -e '.log_tail == "license *** sig *** b64 ***\n"' "$WORK/shipyard-body"
+# The post step is given the inputs, so it knows what to leave out.
+assert "action.yml: post gets the license and token inputs" bash -c \
+  'awk "/rystic-action.sh\" post/ { f = 1 } f" "$1" | grep -qF "INPUT_LICENSE: \${{ inputs.license }}" &&
+   awk "/rystic-action.sh\" post/ { f = 1 } f" "$1" | grep -qF "INPUT_TOKEN: \${{ inputs.token }}"' _ "$ROOT/action.yml"
+
 # The exchange runs where a stack-file needs no Docker login too, so up still gets a key.
 mkdir -p "$WORK/nodocker"
 for tool in bash env cat sed tr base64 mkdir rm dirname basename jq curl awk grep head ls sleep date od chmod; do ln -sf "$(command -v "$tool")" "$WORK/nodocker/$tool"; done
