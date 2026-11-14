@@ -931,6 +931,96 @@ STATE_OF=check-saves SUB='test' run_case saved-run INPUT_RUN= INPUT_WORKING_DIRE
 assert "saved-run: test runs check's run input" [ "$rc" = 4 ]
 assert "saved-run: in check's working-directory" grep -qF "saved-run in $WORK" <<<"$out"
 
+# --- the disk clean-up ---------------------------------------------------------
+expect_fail free-disk-not-boolean 'free-disk must be true or false' "$L" "$STACK" INPUT_FREE_DISK=yes
+
+# disk_tree: a fake hosted image under $DISK: the Android SDK, .NET, Haskell,
+# and a tool cache with CodeQL, Go and two Pythons.
+DISK=$WORK/disk-root
+CACHE=$DISK/opt/hostedtoolcache
+disk_tree() {
+  rm -rf "$DISK"
+  local d
+  for d in usr/local/lib/android/sdk/ndk/27 usr/local/lib/android/sdk/build-tools/35 usr/share/dotnet/sdk opt/ghc/9.8 \
+    opt/hostedtoolcache/CodeQL/2.19/x64 opt/hostedtoolcache/go/1.22/x64 \
+    opt/hostedtoolcache/Python/3.12.3/x64/bin opt/hostedtoolcache/Python/3.11.9/x64; do
+    mkdir -p "$DISK/$d" && touch "$DISK/$d/file"
+  done
+  # What the image's own environment names, which keeps nothing.
+  mkdir -p "$DISK/etc"
+  printf '%s\n' "ANDROID_HOME=$DISK/usr/local/lib/android/sdk" "GOROOT_1_22_X64=$CACHE/go/1.22/x64" \
+    "PATH=\"$DISK/usr/share/dotnet:/usr/bin\"" >"$DISK/etc/environment"
+}
+IMAGE_ENV=(ANDROID_HOME="$DISK/usr/local/lib/android/sdk" GOROOT_1_22_X64="$CACHE/go/1.22/x64")
+HOSTED=(RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux ImageOS=ubuntu24 RYSTIC_FREE_DISK_ROOT="$DISK" RYSTIC_FREE_DISK_SUDO= AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache)
+gone() { [ ! -e "$DISK/$1" ]; }
+kept() { [ -e "$DISK/$1" ]; }
+
+expect_ok disk-check "$L" "$STACK"
+disk_tree
+STATE_OF=disk-check SUB=disk run_case disk-hosted "${HOSTED[@]}" "${IMAGE_ENV[@]}" PATH="$DISK/usr/share/dotnet:$PATH" pythonLocation="$CACHE/Python/3.12.3/x64"
+assert "disk-hosted: exits 0" [ "$rc" = 0 ]
+assert "disk-hosted: logs the free disk before" grep -qE '^rystic-action: free disk before: [0-9.]+ GB$' <<<"$out"
+assert "disk-hosted: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
+for d in usr/local/lib/android usr/share/dotnet opt/ghc opt/hostedtoolcache/CodeQL opt/hostedtoolcache/go opt/hostedtoolcache/Python/3.11.9; do
+  assert "disk-hosted: deletes $d" gone "$d"
+done
+assert "disk-hosted: keeps the Python the environment names" kept opt/hostedtoolcache/Python/3.12.3/x64/bin/file
+
+# A toolchain a setup action, the job or the test command names stays.
+disk_tree
+STATE_OF=disk-check SUB=disk run_case disk-setup-dotnet "${HOSTED[@]}" DOTNET_ROOT="$DISK/usr/share/dotnet/" \
+  PATH="$DISK/usr/local/.ghcup/bin:$PATH" AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache/ GOROOT="$CACHE/go/1.22"
+assert "disk-setup-dotnet: keeps the .NET DOTNET_ROOT names" kept usr/share/dotnet/sdk/file
+assert "disk-setup-dotnet: keeps the Go a value ending at its version names, with a trailing slash on the tool cache" kept opt/hostedtoolcache/go/1.22/x64/file
+assert "disk-setup-dotnet: still deletes the Android SDK" gone usr/local/lib/android
+expect_ok disk-run-names "$L" "$STACK" INPUT_RUN="$CACHE/Python/3.11.9/x64/bin/python -m pytest"
+disk_tree
+STATE_OF=disk-run-names SUB=disk run_case disk-run-names-run "${HOSTED[@]}"
+assert "disk-run-names: keeps the Python run names" kept opt/hostedtoolcache/Python/3.11.9/x64/file
+assert "disk-run-names: deletes the other Python" gone opt/hostedtoolcache/Python/3.12.3
+
+disk_tree
+STATE_OF=disk-check SUB=disk run_case disk-custom-image "${HOSTED[@]}" ImageOS=
+assert "disk-custom-image: deletes nothing" kept usr/local/lib/android/sdk/ndk/27/file
+touch "$DISK/.dockerenv"
+STATE_OF=disk-check SUB=disk run_case disk-container "${HOSTED[@]}"
+assert "disk-container: says so" grep -qF 'not a GitHub-hosted Linux runner' <<<"$out"
+assert "disk-container: deletes nothing" kept usr/local/lib/android/sdk/ndk/27/file
+rm -f "$DISK/.dockerenv"
+
+disk_tree
+STATE_OF=disk-check SUB=disk run_case disk-self-hosted "${HOSTED[@]}" RUNNER_ENVIRONMENT=self-hosted
+assert "disk-self-hosted: says so" grep -qF 'not a GitHub-hosted Linux runner' <<<"$out"
+assert "disk-self-hosted: deletes nothing" kept usr/local/lib/android/sdk/ndk/27/file
+STATE_OF=disk-check SUB=disk run_case disk-macos "${HOSTED[@]}" RUNNER_OS=macOS
+assert "disk-macos: deletes nothing" kept usr/share/dotnet/sdk/file
+STATE_OF=disk-check SUB=disk run_case disk-no-sudo "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO=false
+assert "disk-no-sudo: says so" grep -qF 'no passwordless sudo' <<<"$out"
+assert "disk-no-sudo: deletes nothing" kept opt/ghc/9.8/file
+
+expect_ok disk-off "$L" "$STACK" INPUT_FREE_DISK=false
+STATE_OF=disk-off SUB=disk run_case disk-off-run "${HOSTED[@]}"
+assert "disk-off: says so" grep -qF 'free-disk is false' <<<"$out"
+assert "disk-off: deletes nothing" kept opt/hostedtoolcache/CodeQL/2.19/x64/file
+
+# A slow deletion: the step ends at its wait and leaves the rest running.
+printf '#!/bin/sh\n[ "$1" = true ] || sleep 3\nexec "$@"\n' >"$WORK/slow-sudo" && chmod +x "$WORK/slow-sudo"
+start=$SECONDS
+STATE_OF=disk-check SUB=disk run_case disk-slow "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo" RYSTIC_FREE_DISK_WAIT=0
+assert "disk-slow: exits 0" [ "$rc" = 0 ]
+assert "disk-slow: ends before the deletion does" [ $((SECONDS - start)) -lt 3 ]
+assert "disk-slow: says up waits" grep -qF 'up waits for the rest' <<<"$out"
+assert "disk-slow: leaves the wait to up" grep -qx pending "$WORK/state-disk-check/vars/disk"
+slow_done=$(cat "$WORK/state-disk-check/vars/disk_done")
+# A second use of the action in the job: the first deletion's end never marks it done.
+expect_ok disk-check "$L" "$STACK"
+disk_tree
+STATE_OF=disk-check SUB=disk run_case disk-slow-again "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo" RYSTIC_FREE_DISK_WAIT=0
+assert "disk-slow-again: its own done file" [ "$(cat "$WORK/state-disk-check/vars/disk_done")" != "$slow_done" ]
+for _ in $(seq 60); do [ -f "$(cat "$WORK/state-disk-check/vars/disk_done")" ] && break; sleep 1; done
+assert "disk-slow: the deletion finishes in the background" gone usr/local/lib/android
+
 echo
 if [ "$failures" -gt 0 ]; then
   echo "$failures failed"

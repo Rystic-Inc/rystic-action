@@ -35,7 +35,7 @@ The job fails when the test command fails.
 
 ## What it does
 
-1. Checks the inputs and the credential's shape, and masks the credential in the log.
+1. Checks the inputs and the credential's shape, and masks the credential in the log. On a GitHub-hosted Linux runner, with `free-disk`, starts deleting the preinstalled toolchains a stack doesn't use, in the background; the stack waits for it before it builds.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. With no credential set, trades the job's GitHub OIDC token for a short-lived key. Then logs Docker in to `registry.rystic.ai` with the credential.
 4. Starts the stack, one of three ways:
@@ -99,6 +99,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
+| `free-disk` | no | `true` | On a GitHub-hosted Linux runner, delete what the image preinstalls that a stack doesn't use before the stack builds: the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, keeping any toolchain a setup action put on `PATH` or in the environment, or that `start` or `run` names. That frees about 20–30 GB of the runner's 14 GB free, which a large app's images and the simulators' can fill. The log shows the free disk before and after. Self-hosted runners, custom images and container jobs are left as they are. Set `false` if a later step uses one of the image's own toolchains, such as its .NET, without a setup action. |
 | `post-results` | no | `false` | Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a `Shipyard` check and a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
