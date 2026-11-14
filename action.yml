@@ -7,11 +7,11 @@ branding:
 
 inputs:
   license:
-    description: Your Rystic license, the license file's JSON or its base64, from a repository secret. Set this or token.
+    description: 'Your Rystic license, the license file''s JSON or its base64, from a repository secret. Set this or token, or neither, to trade the job''s OIDC token for a key: that needs the Shipyard GitHub App installed and linked, and `permissions: id-token: write`.'
     required: false
     default: ''
   token:
-    description: Your Rystic API key (rys_...), from a repository secret. Set this or license.
+    description: 'Your Rystic API key (rys_...), from a repository secret. Set this or license, or neither, to trade the job''s OIDC token for a key: that needs the Shipyard GitHub App installed and linked, and `permissions: id-token: write`.'
     required: false
     default: ''
   rystic-version:
@@ -70,9 +70,9 @@ outputs:
     value: ${{ steps.report.outputs.results }}
 
 # check saves the inputs for the later steps, and only login and up get the
-# license or token. The logs, their upload, the teardown, the report, its
-# upload and the post run once check passed, whatever failed or was cancelled
-# after it. The logs go up before the teardown, in case it hangs; the results,
+# license or token; with neither, login trades the job's OIDC token for a key.
+# The logs, their upload, the teardown, the report, its upload and the post
+# run once check passed, whatever failed or was cancelled after it. The logs go up before the teardown, in case it hangs; the results,
 # which rystic compose down writes, go up after it as an artifact of their own,
 # and with post-results to the Shipyard GitHub App.
 runs:

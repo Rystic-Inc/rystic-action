@@ -642,6 +642,182 @@ if [ "$(id -u)" != 0 ]; then
   assert "post-nofifo: warns" grep -qF 'no FIFO could be made' <<<"$out"
 fi
 
+# --- trading the job's OIDC token for a key, with neither license nor token set ----------
+# A fake GitHub OIDC endpoint and exchange. The exchange answers each POST with
+# the next line of $WORK/exchange-script, "STATUS RETRY-AFTER BODY" (- for no
+# Retry-After), and records the Authorization of each in $WORK/exchange-auth.
+cat >"$WORK/fake-exchange.py" <<'PY'
+import base64, json, sys, http.server, socketserver, urllib.parse
+work = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def answer(self, status, body, headers=()):
+        self.send_response(status)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        with open(work + "/exchange-oidc-request", "w") as f:
+            f.write(self.headers.get("Authorization", "") + "\n" + u.query + "\n")
+        value = "" if open(work + "/exchange-oidc-empty").read() == "1" else "ex-oidc-header.ex-oidc-claims.ex-oidc-signature"
+        self.answer(200, json.dumps({"value": value}).encode())
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        self.rfile.read(n)
+        with open(work + "/exchange-auth", "a") as f: f.write(self.headers.get("Authorization", "") + "\n")
+        lines = open(work + "/exchange-script").read().split("\n")
+        line, rest = lines[0], [l for l in lines[1:] if l]
+        open(work + "/exchange-script", "w").write("\n".join(rest) + ("\n" if rest else ""))
+        status, retry, body = line.split(" ", 2)
+        self.answer(int(status), body.encode(), [] if retry == "-" else [("Retry-After", retry)])
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+EXCHANGE_PORT=$(free_port)
+python3 "$WORK/fake-exchange.py" "$EXCHANGE_PORT" "$WORK" >/dev/null 2>&1 &
+EXCHANGE_PID=$!
+trap 'rm -rf "$WORK"; kill ${SERVER_PID:-} ${SHIPYARD_PID:-} ${EXCHANGE_PID:-} 2>/dev/null' EXIT
+for _ in $(seq 50); do curl -fsS -o /dev/null "http://127.0.0.1:$EXCHANGE_PORT/up" 2>/dev/null && break; sleep 0.1; done
+EX_OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$EXCHANGE_PORT/token?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=ex-request-token-5678
+  RYSTIC_EXCHANGE_URL="http://127.0.0.1:$EXCHANGE_PORT/api/github/exchange")
+EX_JWT=ex-oidc-header.ex-oidc-claims.ex-oidc-signature
+EX_KEY=rys_EXCHANGEDkeyEXCHANGEDkeyEXCHANGEDkey0123456
+# exchange_case NAME SCRIPT VAR=VALUE...: runs login after a check with
+# neither credential, the exchange answering SCRIPT's lines in turn.
+exchange_case() {
+  local name=$1 script=$2
+  shift 2
+  printf '%s\n' "$script" >"$WORK/exchange-script"
+  printf '%s' "${OIDC_EMPTY:-0}" >"$WORK/exchange-oidc-empty"
+  rm -f "$WORK/exchange-auth" "$WORK/exchange-oidc-request" "$WORK/stdin" "$WORK/login-args"
+  run_case "$name-check" "$STACK" "${EX_OIDC[@]}"
+  STATE_OF=$name-check SUB='login' run_case "$name" "${EX_OIDC[@]}" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" "$@"
+}
+posts() { if [ -f "$WORK/exchange-auth" ]; then wc -l <"$WORK/exchange-auth" | tr -d ' '; else echo 0; fi; }
+
+# With neither credential and no OIDC token, check says both ways to fix it.
+expect_fail exchange-no-permission 'grant the job permissions: id-token: write' "$STACK"
+assert "exchange-no-permission: names the link page" grep -qF 'https://www.rystic.ai/github/connect' <<<"$out"
+assert "exchange-no-permission: names the key secret" grep -qF 'RYSTIC_TOKEN' <<<"$out"
+expect_fail exchange-half-permission 'id-token: write' "$STACK" ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1:1/token
+expect_ok exchange-check "$STACK" "${EX_OIDC[@]}"
+assert "exchange-check: saves the exchange credential" grep -qx exchange "$WORK/state-exchange-check/vars/credential"
+assert "exchange-check: makes no request" [ "$(posts)" = 0 ]
+
+exchange_case exchange-ok "200 - {\"token\":\"$EX_KEY\",\"expires_at\":\"2026-11-13T23:00:00Z\",\"org\":\"Acme\"}"
+assert "exchange-ok: passes" [ "$rc" = 0 ]
+assert "exchange-ok: asks GitHub with the request token" grep -qx 'bearer ex-request-token-5678' "$WORK/exchange-oidc-request"
+assert "exchange-ok: for the exchange's audience" grep -qiF 'api-version=2.0&audience=https%3A%2F%2Fwww.rystic.ai' "$WORK/exchange-oidc-request"
+assert "exchange-ok: not Shipyard's" bash -c '! grep -qiF app.rystic.ai "$1"' _ "$WORK/exchange-oidc-request"
+assert "exchange-ok: posts the OIDC token once" [ "$(cat "$WORK/exchange-auth")" = "Bearer $EX_JWT" ]
+assert "exchange-ok: masks the key" grep -qxF "::add-mask::$EX_KEY" <<<"$out"
+assert "exchange-ok: masks both tokens before anything else it prints" \
+  [ "$(head -n 2 <<<"$out")" = "::add-mask::$EX_JWT"$'\n'"::add-mask::$EX_KEY" ]
+assert "exchange-ok: names the org" grep -qF 'Acme' <<<"$out"
+never_echoes "exchange-ok: key" "$EX_KEY"
+never_echoes "exchange-ok: OIDC token" "$EX_JWT"
+never_echoes "exchange-ok: request token" ex-request-token-5678
+assert "exchange-ok: logs in as the token user" grep -q -- '-u token' "$WORK/login-args"
+assert "exchange-ok: with the key" [ "$(cat "$WORK/stdin")" = "$EX_KEY" ]
+assert "exchange-ok: leaves no answer behind" bash -c '! grep -rqF "$1" "$2" --exclude=exchanged_key' _ "$EX_KEY" "$WORK/state-exchange-ok-check"
+assert "exchange-ok: the key file is the user's alone" bash -c '[ "$(ls -l "$1" | cut -c1-10)" = "-rw-------" ]' _ "$WORK/state-exchange-ok-check/vars/exchanged_key"
+STATE_OF=exchange-ok-check SUB='up' run_case exchange-up RYSTIC_LICENSE=from-the-runner PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "exchange-up: passes" [ "$rc" = 0 ]
+assert "exchange-up: the stack gets the key as RYSTIC_TOKEN" grep -qx "license=unset token=$EX_KEY token_file=unset" "$WORK/up-env"
+STATE_OF=exchange-ok-check SUB='down' run_case exchange-down PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+assert "exchange-down: removes the key" [ ! -e "$WORK/state-exchange-ok-check/vars/exchanged_key" ]
+
+# A credential set as an input or in the environment wins, and nothing is exchanged.
+for case in "token-input:INPUT_TOKEN=$FAKE_TOKEN:token" "license-input:INPUT_LICENSE=$FAKE_LICENSE:license" \
+  "token-env:RYSTIC_TOKEN=$FAKE_TOKEN:token" "license-env:RYSTIC_LICENSE=$FAKE_LICENSE:license"; do
+  name=${case%%:*} rest=${case#*:}
+  set_var=${rest%:*} want=${rest##*:}
+  printf '%s\n' "200 - {\"token\":\"$EX_KEY\"}" >"$WORK/exchange-script"
+  rm -f "$WORK/exchange-auth" "$WORK/stdin"
+  run_case "wins-$name" "$STACK" "${EX_OIDC[@]}" "$set_var"
+  assert "wins-$name: check passes" [ "$rc" = 0 ]
+  assert "wins-$name: saves the $want credential" grep -qx "$want" "$WORK/state-wins-$name/vars/credential"
+  STATE_OF=wins-$name SUB='login' run_case "wins-$name-login" "${EX_OIDC[@]}" "$set_var" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK"
+  assert "wins-$name: logs in as $want" grep -q -- "-u $want" "$WORK/login-args"
+  assert "wins-$name: exchanges nothing" [ "$(posts)" = 0 ]
+done
+assert "wins-license-env: logs in with the variable's license" [ "$(cat "$WORK/stdin")" = "$FAKE_LICENSE" ]
+run_case env-token-masked "$STACK" RYSTIC_TOKEN="$FAKE_TOKEN"
+assert "env-token-masked: masked" grep -qxF "::add-mask::$FAKE_TOKEN" <<<"$out"
+expect_fail env-token-bad 'RYSTIC_TOKEN is not a Rystic API key' "$STACK" RYSTIC_TOKEN=rys_tooshort-env-secret
+never_echoes env-token-bad rys_tooshort-env-secret
+# An input wins over the other credential's variable, which is then no "both".
+expect_ok input-over-env "$STACK" INPUT_LICENSE="$FAKE_LICENSE" RYSTIC_TOKEN="$FAKE_TOKEN"
+assert "input-over-env: the license input" grep -qx license "$WORK/state-input-over-env/vars/credential"
+expect_fail env-both 'set license or token, not both' "$STACK" RYSTIC_LICENSE="$FAKE_LICENSE" RYSTIC_TOKEN="$FAKE_TOKEN"
+
+# A refusal fails login with the exchange's own sentence; not_linked names the link page too.
+exchange_case exchange-not-linked '403 - {"error":"not_linked","link_url":"https://www.rystic.ai/github/connect","message":"This Shipyard installation is not linked to a Rystic organization."}'
+assert "exchange-not-linked: fails" [ "$rc" != 0 ]
+assert "exchange-not-linked: prints the message" grep -qF 'This Shipyard installation is not linked to a Rystic organization.' <<<"$out"
+assert "exchange-not-linked: prints the link URL" grep -qF 'https://www.rystic.ai/github/connect' <<<"$out"
+assert "exchange-not-linked: logs nothing in" [ ! -e "$WORK/login-args" ]
+assert "exchange-not-linked: saves no key" [ ! -e "$WORK/state-exchange-not-linked-check/vars/exchanged_key" ]
+never_echoes "exchange-not-linked: OIDC token" "$EX_JWT"
+for case in '401:invalid_token:The token is expired.' '403:event_refused:Runs started by workflow_run cannot use Rystic.' \
+  '403:installation_suspended:The Shipyard installation is suspended.' '402:plan:Your plan does not include CI use.' \
+  '400:bad_request:The request had no token.'; do
+  IFS=: read -r status code msg <<<"$case"
+  exchange_case "exchange-$code" "$status - {\"error\":\"$code\",\"message\":\"$msg\"}"
+  assert "exchange-$code: fails" [ "$rc" != 0 ]
+  assert "exchange-$code: prints the message" grep -qF "$msg" <<<"$out"
+  assert "exchange-$code: asks once" [ "$(posts)" = 1 ]
+done
+exchange_case exchange-message-lines '403 - {"error":"plan","message":"line one\n::error::injected"}'
+assert "exchange-message-lines: keeps the message on the error's line" bash -c '! grep -q "^::error::injected" <<<"$1"' _ "$out"
+
+# 429 waits Retry-After and asks once more; 503 asks again after a short wait.
+exchange_case exchange-429-then-ok "429 1 {\"error\":\"rate_limited\",\"message\":\"Slow down.\"}
+200 - {\"token\":\"$EX_KEY\"}"
+assert "exchange-429-then-ok: passes" [ "$rc" = 0 ]
+assert "exchange-429-then-ok: asked twice" [ "$(posts)" = 2 ]
+exchange_case exchange-429-twice '429 1 {"error":"rate_limited","message":"Too many exchanges for this installation."}
+429 1 {"error":"rate_limited","message":"Too many exchanges for this installation."}
+200 - {}'
+assert "exchange-429-twice: fails" [ "$rc" != 0 ]
+assert "exchange-429-twice: asked twice, not more" [ "$(posts)" = 2 ]
+assert "exchange-429-twice: prints the message" grep -qF 'Too many exchanges for this installation.' <<<"$out"
+exchange_case exchange-503-then-ok "503 - {\"error\":\"unavailable\"}
+200 - {\"token\":\"$EX_KEY\"}"
+assert "exchange-503-then-ok: passes" [ "$rc" = 0 ]
+assert "exchange-503-then-ok: asked twice" [ "$(posts)" = 2 ]
+exchange_case exchange-503 '503 - {"error":"unavailable"}
+503 - {"error":"unavailable"}
+503 - {"error":"unavailable"}
+200 - {}'
+assert "exchange-503: fails" [ "$rc" != 0 ]
+assert "exchange-503: asked three times" [ "$(posts)" = 3 ]
+assert "exchange-503: says it is unavailable" grep -qF 'unavailable' <<<"$out"
+exchange_case exchange-404 '404 - Not Found'
+assert "exchange-404: fails" [ "$rc" != 0 ]
+assert "exchange-404: names the status" grep -qF 'HTTP 404' <<<"$out"
+exchange_case exchange-no-key '200 - {"expires_at":"x"}'
+assert "exchange-no-key: fails" [ "$rc" != 0 ]
+assert "exchange-no-key: says no key came back" grep -qF 'no key' <<<"$out"
+assert "exchange-no-key: logs nothing in" [ ! -e "$WORK/login-args" ]
+assert "exchange-no-key: masks nothing short" no_short_masks
+exchange_case exchange-unreachable '200 - {}' RYSTIC_EXCHANGE_URL="http://127.0.0.1:$CLOSED/api/github/exchange"
+assert "exchange-unreachable: fails" [ "$rc" != 0 ]
+assert "exchange-unreachable: says it could not reach it" grep -qF "could not reach http://127.0.0.1:$CLOSED/api/github/exchange" <<<"$out"
+OIDC_EMPTY=1 exchange_case exchange-no-oidc "200 - {\"token\":\"$EX_KEY\"}"
+assert "exchange-no-oidc: fails" [ "$rc" != 0 ]
+assert "exchange-no-oidc: says GitHub gave no token" grep -qF 'GitHub gave the job no OIDC token' <<<"$out"
+assert "exchange-no-oidc: exchanges nothing" [ "$(posts)" = 0 ]
+# The exchange runs where a stack-file needs no Docker login too, so up still gets a key.
+mkdir -p "$WORK/nodocker"
+for tool in bash env cat sed tr base64 mkdir rm dirname basename jq curl awk grep head ls sleep date od chmod; do ln -sf "$(command -v "$tool")" "$WORK/nodocker/$tool"; done
+printf '%s\n' "200 - {\"token\":\"$EX_KEY\"}" >"$WORK/exchange-script"
+printf 0 >"$WORK/exchange-oidc-empty"
+run_case exchange-nodocker-check "$STACK" "${EX_OIDC[@]}"
+STATE_OF=exchange-nodocker-check SUB='login' run_case exchange-nodocker "${EX_OIDC[@]}" PATH="$WORK/nodocker"
+assert "exchange-nodocker: passes" [ "$rc" = 0 ]
+assert "exchange-nodocker: saves the key" [ "$(cat "$WORK/state-exchange-nodocker-check/vars/exchanged_key")" = "$EX_KEY" ]
+
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"
 SUB='test' run_case run-fails INPUT_RUN='echo failing; exit 3'

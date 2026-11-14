@@ -4,7 +4,8 @@
 #   check     validates the inputs and the credential's shape, masks the
 #             credential, and saves the other inputs for the later steps
 #   install   installs the rystic CLI at rystic-version and puts it on PATH
-#   login     logs Docker in to registry.rystic.ai with the credential
+#   login     with no credential set, trades the job's OIDC token for a key;
+#             then logs Docker in to registry.rystic.ai with the credential
 #   up        starts the stack: the stack-file's simulators (rystic up), the
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
@@ -22,7 +23,8 @@
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
-# API key (the token input), and only login and up get it.
+# API key: the license or token input, else RYSTIC_LICENSE or RYSTIC_TOKEN,
+# else a key the exchange gives. Only login and up get it.
 # The steps share $RYSTIC_ACTION_STATE (default $RUNNER_TEMP/rystic-action).
 set -euo pipefail
 
@@ -38,6 +40,11 @@ INSTALL_URL=https://www.rystic.ai/install.sh
 # Where post sends the results, and the audience of the token it sends.
 RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
 RESULTS_AUDIENCE=https://app.rystic.ai
+# Where login trades the job's OIDC token for a key, and its token's audience,
+# which the results URL refuses; the most it waits on a Retry-After.
+EXCHANGE_URL=${RYSTIC_EXCHANGE_URL:-https://www.rystic.ai/api/github/exchange}
+EXCHANGE_AUDIENCE=https://www.rystic.ai
+EXCHANGE_MAX_WAIT=30
 # The most of the test's output post sends, and the most it sends at all,
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
@@ -97,33 +104,63 @@ license_json() {
              then .[0] else error("not a license") end' <<<"$decoded" 2>/dev/null
 }
 
-# token: the token input without whitespace.
-token() { printf '%s' "${INPUT_TOKEN:-}" | tr -d '[:space:]'; }
+# from_env: neither input is set, so RYSTIC_LICENSE and RYSTIC_TOKEN stand in.
+from_env() { [[ ${INPUT_LICENSE:-} != *[![:space:]]* && ${INPUT_TOKEN:-} != *[![:space:]]* ]]; }
+
+# license_raw, token: the license, and the API key without whitespace, from
+# the inputs or else the environment.
+license_raw() { if from_env; then printf '%s' "${RYSTIC_LICENSE:-}"; else printf '%s' "${INPUT_LICENSE:-}"; fi; }
+token() { if from_env; then printf '%s' "${RYSTIC_TOKEN:-}"; else printf '%s' "${INPUT_TOKEN:-}"; fi | tr -d '[:space:]'; }
+
+# credential_user: the registry user, token for an API key however it came.
+credential_user() {
+  case $(state_get credential) in token | exchange) echo token ;; *) echo license ;; esac
+}
 
 # credential_secret: what the registry and the stack get, the API key or the
 # license as one line of JSON.
 credential_secret() {
-  if [ "$(state_get credential)" = token ]; then token; else license_json "$INPUT_LICENSE"; fi
+  case $(state_get credential) in
+    token) token ;;
+    exchange) state_get exchanged_key ;;
+    *) license_json "$(license_raw)" ;;
+  esac
 }
 
+# has_oidc: GitHub gives this job OIDC tokens (id-token: write, not a fork).
+has_oidc() { [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; }
+
+# oidc_token AUDIENCE: the job's GitHub OIDC token for AUDIENCE, or nothing.
+# The request token goes to curl on stdin, never in its arguments.
+oidc_token() {
+  printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+    curl -fsS --max-time 30 --retry 2 --config - --get --data-urlencode "audience=$1" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+    jq -r '.value // empty' 2>/dev/null
+}
+
+# one_line TEXT: TEXT on one line of at most 500 characters, for a log command.
+one_line() { printf '%s' "$1" | tr '\r\n' '  ' | head -c 500; }
+
 cmd_check() {
-  local lic=${INPUT_LICENSE:-} tok credential=license compact
-  tok=$(token)
+  local lic tok credential=license tname='the token input' lname='the license input'
+  lic=$(license_raw) tok=$(token)
+  if from_env; then tname=RYSTIC_TOKEN lname=RYSTIC_LICENSE; fi
   if [[ $lic != *[![:space:]]* && -z $tok ]]; then
-    die "neither license nor token is set. To fix it, add your Rystic API key as the repository secret RYSTIC_TOKEN: create a Team (for CI) key at https://www.rystic.ai/account/api-keys, run gh secret set RYSTIC_TOKEN and paste it, and pass it as token: \${{ secrets.RYSTIC_TOKEN }} (or pass a license file as license: \${{ secrets.RYSTIC_LICENSE }}). Pull requests from forks get no secrets, so skip this step for them (the README shows how)."
+    has_oidc || die "neither license nor token is set, and GitHub gives this job no OIDC token to trade for a key. To fix it, either install the Shipyard GitHub App on the repository, link it at https://www.rystic.ai/github/connect and grant the job permissions: id-token: write; or add your Rystic API key as the repository secret RYSTIC_TOKEN: create a Team (for CI) key at https://www.rystic.ai/account/api-keys, run gh secret set RYSTIC_TOKEN and paste it, and pass it as token: \${{ secrets.RYSTIC_TOKEN }} (or pass a license file as license: \${{ secrets.RYSTIC_LICENSE }}). Pull requests from forks get neither secrets nor an OIDC token, so skip this step for them (the README shows how)."
+    credential=exchange
   fi
   if [[ $lic == *[![:space:]]* && -n $tok ]]; then die "set license or token, not both"; fi
   local tool
   for tool in jq curl; do command -v "$tool" >/dev/null || die "$tool is not installed on this runner, and the action needs it"; done
   if [ -n "$tok" ]; then
     if ! [[ $tok =~ ^rys_[A-Za-z0-9_-]{43}$ ]]; then
-      if license_json "$INPUT_TOKEN" >/dev/null; then die "the token input holds a license file: pass it as license."; fi
-      die "the token input is not a Rystic API key (rys_ and 43 more characters)."
+      if license_json "$tok" >/dev/null; then die "$tname holds a license file: pass it as license."; fi
+      die "$tname is not a Rystic API key (rys_ and 43 more characters)."
     fi
     echo "::add-mask::$tok"
     credential=token
   fi
-  [ "$credential" = token ] || cmd_check_license "$lic"
+  [ "$credential" != license ] || cmd_check_license "$lic" "$lname"
 
   workdir
   cmd_check_inputs "$credential"
@@ -131,8 +168,8 @@ cmd_check() {
 
 cmd_check_license() {
   local lic=$1 compact
-  [[ $lic != rys_* ]] || die "the license input holds an API key (rys_...): pass it as token."
-  compact=$(license_json "$lic") || die "the license input is not a Rystic license: pass the license file's JSON, or its base64."
+  [[ $lic != rys_* ]] || die "$2 holds an API key (rys_...): pass it as token."
+  compact=$(license_json "$lic") || die "$2 is not a Rystic license: pass the license file's JSON, or its base64."
   # Masked whole, by the fields a tool might print alone, and by each line of
   # wrapped base64. A mask under 8 characters would hide that text log-wide.
   local line raw_lines=
@@ -158,7 +195,7 @@ cmd_check_inputs() {
   [ -f "$file" ] || die "$mode-file $file: no such file under $(pwd)"
   # The variable itself, not RYSTIC_TOKEN_FILE or a comment; one process, as
   # an early exit in a pipe would read as a miss under pipefail.
-  if [ "$1" = token ] && [ "$mode" = compose ] &&
+  if [ "$1" != license ] && [ "$mode" = compose ] &&
     ! awk '!/^[[:space:]]*#/ && /(^|[^A-Za-z0-9_])RYSTIC_TOKEN([^A-Za-z0-9_]|$)/ { found = 1 } END { exit !found }' "$file"; then
     echo "::warning title=rystic-action::compose-file $file never names RYSTIC_TOKEN, so its simulators get no API key unless an env_file gives it: add RYSTIC_TOKEN: \${RYSTIC_TOKEN} to each simulator's environment"
   fi
@@ -243,6 +280,7 @@ cmd_install() {
 }
 
 cmd_login() {
+  [ "$(state_get credential)" != exchange ] || exchange_key
   if ! command -v docker >/dev/null; then
     case $(state_get mode) in
       compose) die "docker is not installed on this runner, and a compose-file needs it" ;;
@@ -267,25 +305,86 @@ cmd_login() {
     state_set docker_host "$(runner_docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   fi
   # The user names the credential: -u license, or -u token for an API key.
-  user=$(state_get credential) secret=$(credential_secret)
-  user=${user:-license}
+  user=$(credential_user) secret=$(credential_secret)
   if ! err=$(printf '%s' "$secret" | docker login "$REGISTRY" -u "$user" --password-stdin 2>&1); then
     die "docker login to $REGISTRY refused the $user (expired, revoked, or not a current one?): ${err//"$secret"/<$user>}"
   fi
   note "docker logged in to $REGISTRY"
 }
 
+# exchange_key: trades the job's OIDC token at EXCHANGE_URL for a short-lived
+# API key, masks it, and saves it for login and up. A refusal fails with the
+# exchange's own message. A 429 is asked once more after its Retry-After, at
+# most EXCHANGE_MAX_WAIT seconds; a 503 or no answer twice more, 2 and 4
+# seconds apart. Neither token is ever printed.
+exchange_key() {
+  local oidc status attempt=0 wait error message link key
+  local answer=$STATE/exchange-answer.json headers=$STATE/exchange-headers
+  has_oidc || die "GitHub gives this job no OIDC token: grant the job permissions: id-token: write, or set a license or token"
+  oidc=$(oidc_token "$EXCHANGE_AUDIENCE") || oidc=''
+  [ -n "$oidc" ] || die "GitHub gave the job no OIDC token for $EXCHANGE_AUDIENCE, so there is no key to run with. Try the run again, or set a license or token."
+  echo "::add-mask::$oidc"
+  while :; do
+    attempt=$((attempt + 1))
+    status=$(
+      umask 077
+      printf 'header = "Authorization: Bearer %s"\n' "$oidc" |
+        curl -sS --max-time 30 --config - --data '' -D "$headers" -o "$answer" -w '%{http_code}' "$EXCHANGE_URL" 2>/dev/null
+    ) || status=000
+    if [ "$status" = 429 ] && [ "$attempt" -lt 2 ]; then
+      # Seconds; a date or a number too long to read waits the most.
+      wait=$(awk -F': *' 'tolower($1) == "retry-after" { sub(/[ \t\r]+$/, "", $2); print $2 }' "$headers" 2>/dev/null | tail -n 1)
+      if [ -z "$wait" ]; then
+        wait=5
+      elif ! [[ $wait =~ ^[0-9]{1,6}$ ]] || [ "$((10#$wait))" -gt "$EXCHANGE_MAX_WAIT" ]; then
+        wait=$EXCHANGE_MAX_WAIT
+      fi
+      note "the exchange is rate limited: asking again in $((10#$wait)) s"
+      sleep "$((10#$wait))"
+      continue
+    fi
+    if [[ $status =~ ^(503|000)$ ]] && [ "$attempt" -lt 3 ]; then
+      note "the exchange did not answer (HTTP $status): asking again in $((2 * attempt)) s"
+      sleep "$((2 * attempt))"
+      continue
+    fi
+    break
+  done
+  rm -f "$headers"
+  if [ "$status" = 200 ]; then
+    key=$(jq -r '.token // empty | strings' "$answer" 2>/dev/null) || key=''
+    message=$(jq -r '"for \(.org // "your organization"), until \(.expires_at // "it expires")"' "$answer" 2>/dev/null) || message=''
+    rm -f "$answer"
+    # A key under 8 characters would mask that text log-wide.
+    [[ $key =~ ^[A-Za-z0-9_.+/=~-]{8,}$ ]] || die "the exchange at $EXCHANGE_URL answered with no key"
+    echo "::add-mask::$key"
+    (umask 077 && state_set exchanged_key "$key")
+    note "traded the job's OIDC token for a Rystic key $(one_line "$message")"
+    return
+  fi
+  error=$(jq -r '.error // empty | strings' "$answer" 2>/dev/null) || error=''
+  message=$(jq -r '.message // empty | strings' "$answer" 2>/dev/null) || message=''
+  link=$(jq -r '.link_url // empty | strings' "$answer" 2>/dev/null) || link=''
+  rm -f "$answer"
+  case $status in
+    000) die "could not reach $EXCHANGE_URL to trade the job's OIDC token for a key. Try the run again, or set a license or token." ;;
+    404) die "the exchange at $EXCHANGE_URL is not available (HTTP 404). Set a license or token." ;;
+    503) message=${message:-"the exchange is unavailable. Try the run again, or set a license or token."} ;;
+  esac
+  [ "$error" != not_linked ] || message="$message Link the installation at ${link:-https://www.rystic.ai/github/connect}"
+  die "the exchange at $EXCHANGE_URL refused the job's OIDC token (HTTP $status${error:+ $error}): $(one_line "${message:-no message}")"
+}
+
 cmd_up() {
-  local file project timeout
+  local file project timeout secret
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
+  secret=$(credential_secret)
   # Only one: a simulator built for an API key refuses to start beside a license.
   unset RYSTIC_LICENSE RYSTIC_TOKEN RYSTIC_TOKEN_FILE
-  if [ "$(state_get credential)" = token ]; then
-    RYSTIC_TOKEN=$(credential_secret)
-    export RYSTIC_TOKEN
+  if [ "$(credential_user)" = token ]; then
+    export RYSTIC_TOKEN=$secret
   else
-    RYSTIC_LICENSE=$(credential_secret)
-    export RYSTIC_LICENSE
+    export RYSTIC_LICENSE=$secret
   fi
   if [ "$(state_get mode)" = rystic-compose ]; then
     cmd_up_rystic_compose "$project" "$timeout"
@@ -474,6 +573,7 @@ cmd_down() {
   fi
   if command -v docker >/dev/null && [ -d "$DOCKER_CONFIG" ]; then docker logout "$REGISTRY" >/dev/null 2>&1 || true; fi
   rm -rf "$DOCKER_CONFIG"
+  rm -f "$STATE/vars/exchanged_key"
 }
 
 # cmd_report: the outcome (passed, failed or cancelled) and the first step of
@@ -597,7 +697,7 @@ cmd_post() {
   [ "$(input POST_RESULTS)" = true ] || return 0
   local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
   local tok status started duration=null bytes
-  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+  if ! has_oidc; then
     echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
     return 0
   fi
@@ -605,10 +705,8 @@ cmd_post() {
     echo "::warning title=rystic-action::there is no results.json to post"
     return 0
   fi
-  # The tokens go to curl on stdin, never in its arguments.
-  tok=$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-    curl -fsS --max-time 30 --retry 2 --config - --get --data-urlencode "audience=$RESULTS_AUDIENCE" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
-    jq -r '.value // empty' 2>/dev/null) || tok=''
+  # The token goes to curl on stdin, never in its arguments.
+  tok=$(oidc_token "$RESULTS_AUDIENCE") || tok=''
   if [ -z "$tok" ]; then
     echo "::warning title=rystic-action::GitHub gave no OIDC token, so the results were not posted"
     return 0

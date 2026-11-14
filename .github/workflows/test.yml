@@ -86,6 +86,51 @@ jobs:
           REFUSED_STEP: ${{ steps.refused-token.outputs.failing-step }}
           REFUSED_RESULTS: ${{ steps.refused-token.outputs.results }}
 
+  # Runs the action with neither credential set, against a stand-in exchange
+  # that refuses as an unlinked installation does: login must fail, and the
+  # token GitHub gave must carry the exchange's audience. Forks get no token.
+  exchange:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: a stand-in exchange that records the token's claims
+        run: |
+          cat >"$RUNNER_TEMP/exchange.py" <<'PY'
+          import base64, json, sys, http.server
+          out = sys.argv[1]
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  jwt = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                  claims = jwt.split(".")[1] if jwt.count(".") == 2 else ""
+                  claims = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)) or b"{}")
+                  json.dump({"aud": claims.get("aud"), "iss": claims.get("iss")}, open(out, "w"))
+                  body = json.dumps({"error": "not_linked", "link_url": "https://www.rystic.ai/github/connect",
+                                     "message": "This Shipyard installation is not linked to a Rystic organization."}).encode()
+                  self.send_response(403); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+          http.server.HTTPServer(("127.0.0.1", 18765), H).serve_forever()
+          PY
+          python3 "$RUNNER_TEMP/exchange.py" "$RUNNER_TEMP/claims.json" &
+      - id: unlinked
+        uses: ./
+        continue-on-error: true
+        env:
+          RYSTIC_EXCHANGE_URL: http://127.0.0.1:18765/api/github/exchange
+        with:
+          stack-file: test/fixture/rystic.yaml
+          run: 'true'
+          logs-name: rystic-logs-exchange-unlinked
+      - name: login failed, and the token was for the exchange's audience
+        run: |
+          [ "$OUTCOME/$STEP" = failure/login ] || { echo "::error::an unlinked installation reported $OUTCOME at $STEP, not a failure at login"; exit 1; }
+          jq -e '.aud == "https://www.rystic.ai" and .iss == "https://token.actions.githubusercontent.com"' "$RUNNER_TEMP/claims.json"
+        env:
+          OUTCOME: ${{ steps.unlinked.outcome }}
+          STEP: ${{ steps.unlinked.outputs.failing-step }}
+
   # Runs the action against the fixture app and the GitHub simulator, once
   # passing and once with a test that fails, per stack and credential. A leg
   # needs its credential's secret, RYSTIC_LICENSE_JSON or RYSTIC_TOKEN, so it
