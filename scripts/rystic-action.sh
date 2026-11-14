@@ -367,10 +367,12 @@ exchange_key() {
   message=$(jq -r '.message // empty | strings' "$answer" 2>/dev/null) || message=''
   link=$(jq -r '.link_url // empty | strings' "$answer" 2>/dev/null) || link=''
   rm -f "$answer"
+  # Cut before the way to fix it is added, so a long message never cuts that.
+  message=$(one_line "$message") link=$(one_line "$link")
   case $status in
     000) die "could not reach $EXCHANGE_URL to trade the job's OIDC token for a key. Try the run again, or set a license or token." ;;
     404) die "the exchange at $EXCHANGE_URL is not available (HTTP 404). Set a license or token." ;;
-    5??) die "the exchange at $EXCHANGE_URL failed (HTTP $status): $(one_line "${message:-the exchange is unavailable. Try the run again, or set a license or token.}")" ;;
+    5??) die "the exchange at $EXCHANGE_URL failed (HTTP $status): ${message:-the exchange is unavailable. Try the run again, or set a license or token.}" ;;
   esac
   local owner=${GITHUB_REPOSITORY_OWNER:-} org_settings=''
   [[ ! $owner =~ ^[A-Za-z0-9-]+$ ]] || org_settings=", or for an organization at https://github.com/organizations/$owner/settings/installations"
@@ -378,7 +380,7 @@ exchange_key() {
     not_linked) message="$message Link the installation at ${link:-https://www.rystic.ai/github/connect}" ;;
     repo_not_installed) message="$message Add the repository to the Shipyard installation at https://github.com/settings/installations$org_settings." ;;
   esac
-  die "the exchange at $EXCHANGE_URL refused the job's OIDC token (HTTP $status${error:+ $error}): $(one_line "${message:-no message}")"
+  die "the exchange at $EXCHANGE_URL refused the job's OIDC token (HTTP $status${error:+ $error}): ${message:-no message}"
 }
 
 cmd_up() {

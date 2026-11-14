@@ -773,6 +773,8 @@ assert "exchange-repo-not-installed: prints the message" grep -qF 'Shipyard is n
 assert "exchange-repo-not-installed: says where to add the repository" grep -qF 'https://github.com/settings/installations' <<<"$out"
 assert "exchange-repo-not-installed: and for the organization" grep -qF 'https://github.com/organizations/acme/settings/installations' <<<"$out"
 assert "exchange-repo-not-installed: asks once" [ "$(posts)" = 1 ]
+exchange_case exchange-long-message "403 - {\"error\":\"repo_not_installed\",\"message\":\"$(printf 'x%.0s' $(seq 600))\"}" GITHUB_REPOSITORY_OWNER=acme
+assert "exchange-long-message: keeps the way to fix it after a long message" grep -qF 'https://github.com/organizations/acme/settings/installations' <<<"$out"
 for case in '401:invalid_token:The token is expired.' '403:event_refused:Runs started by workflow_run cannot use Rystic.' \
   '403:installation_suspended:The Shipyard installation is suspended.' '402:plan:Your plan does not include CI use.' \
   '400:bad_request:The request had no token.'; do
@@ -818,6 +820,16 @@ exchange_case exchange-503-then-ok "503 - {\"error\":\"unavailable\"}
 200 - {\"token\":\"$EX_KEY\"}"
 assert "exchange-503-then-ok: passes" [ "$rc" = 0 ]
 assert "exchange-503-then-ok: asked twice" [ "$(posts)" = 2 ]
+exchange_case exchange-500 '500 - {"error":"internal"}
+200 - {}'
+assert "exchange-500: asks once" [ "$(posts)" = 1 ]
+assert "exchange-500: says it failed, not that it refused" bash -c 'grep -qF "failed (HTTP 500)" <<<"$1" && ! grep -q refused <<<"$1"' _ "$out"
+exchange_case exchange-502 '502 - <html>
+502 - <html>
+502 - <html>
+200 - {}'
+assert "exchange-502: asks three times" bash -c '[ "$1" = 3 ] && [ "$2" = "2 4" ]' _ "$(posts)" "$(sleeps)"
+assert "exchange-502: says it failed, and to try again" grep -qF 'failed (HTTP 502): the exchange is unavailable. Try the run again' <<<"$out"
 exchange_case exchange-502-then-ok "502 - <html>Bad Gateway</html>
 504 - <html>Gateway Timeout</html>
 200 - {\"token\":\"$EX_KEY\"}"
