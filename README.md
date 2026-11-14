@@ -2,7 +2,7 @@
 
 Run your tests against [Rystic](https://www.rystic.ai) simulators on every pull request. The action starts simulators of the APIs your app calls on the runner, starts your app, runs your test command, uploads every log, and tears it all down. Point your app at the simulators, by base URL or through [interception](#calls-to-the-real-hosts), and its calls to those APIs never reach the real services.
 
-With a Compose app, run `rystic compose up` on your machine once and commit the `rystic.yaml` it writes. Then the action needs only your key and your test command:
+With a Compose app, run `rystic compose up` on your machine once and commit the `rystic.yaml` it writes. Then the action needs only your key and your test command, or with [the Shipyard GitHub App](#no-secret-the-shipyard-github-app), no key at all:
 
 ```yaml
 on: pull_request
@@ -37,7 +37,7 @@ The job fails when the test command fails.
 
 1. Checks the inputs and the credential's shape, and masks the credential in the log.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
-3. Logs Docker in to `registry.rystic.ai` with the credential.
+3. With no credential set, trades the job's GitHub OIDC token for a short-lived key. Then logs Docker in to `registry.rystic.ai` with the credential.
 4. Starts the stack, one of three ways:
    - With neither `stack-file` nor `compose-file`, it runs `rystic compose --frozen up -d --build` in `working-directory`, which must hold a `rystic.yaml`. That starts your own Compose files beside the simulators `rystic.yaml` lists, and waits for them to turn healthy. `--frozen` never changes `rystic.yaml`: when your app now needs a simulator the file lacks, the step fails and names it, and you run `rystic compose up` on your machine and commit the file.
    - A `stack-file` with `rystic up`.
@@ -51,19 +51,45 @@ The job fails when the test command fails.
 
 ## The credential
 
-Give the action one of these, from a repository secret:
+Give the action one of these, from a repository secret, or neither and [use the Shipyard GitHub App](#no-secret-the-shipyard-github-app):
 
 - **`token`**, an API key, on Free and Pro. Create a **Team (for CI)** key at [Account → API keys](https://www.rystic.ai/account/api-keys), so CI keeps working when a person leaves, then `gh secret set RYSTIC_TOKEN` and paste it at the prompt. The simulators check in with Rystic while they run, so the runner needs outbound HTTPS to `lease.rystic.ai`.
 - **`license`**, a license file, on Enterprise: `gh secret set RYSTIC_LICENSE < rystic-license.json`. JSON or base64 both work.
 
+With neither input set, the action reads the `RYSTIC_TOKEN` or `RYSTIC_LICENSE` environment variable instead, such as one a job's `env:` sets. Either input, or either variable, always wins over the Shipyard GitHub App.
+
 The action logs Docker in with the user `token` or `license` to match, and gives the stack `RYSTIC_TOKEN` or `RYSTIC_LICENSE`, never both. Neither is in the environment of your `start` and `run` commands, and the action removes its registry login when it finishes.
+
+### No secret: the Shipyard GitHub App
+
+With neither a license nor a key set, the action asks GitHub for the job's OIDC token, which proves the repository and run it comes from, and trades it at rystic.ai for a key that lasts 6 hours. The key is masked in the log and used only for the run. Set it up once:
+
+1. Install [the Shipyard GitHub App](https://github.com/apps/shipyard-apps/installations/new) on the repository.
+2. Link the installation to your Rystic organization at [rystic.ai/github/connect](https://www.rystic.ai/github/connect), so its runs use your plan. An organization admin links it.
+3. Grant the job the permission to request the token:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+```
+
+Then leave `token` and `license` out:
+
+```yaml
+      - uses: Rystic-Inc/rystic-action@v1
+        with:
+          run: rystic compose --frozen run --rm --no-deps web npm test
+```
+
+GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses runs started by `pull_request_target` or `workflow_run`, so neither gets a key this way.
 
 ## Inputs
 
 | Input | Required | Default | What it does |
 |---|---|---|---|
-| `token` | one of the two | | Your Rystic API key (`rys_…`). Pass it from a secret. |
-| `license` | one of the two | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. |
+| `token` | no | | Your Rystic API key (`rys_…`). Pass it from a secret. Set this or `license`, or neither to [use the Shipyard GitHub App](#no-secret-the-shipyard-github-app). |
+| `license` | no | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. Set this or `token`, or neither to [use the Shipyard GitHub App](#no-secret-the-shipyard-github-app). |
 | `rystic-version` | no | `0.0.50` | The `rystic` CLI to install: a version such as `0.0.50`, or `latest`. `rystic compose` needs 0.0.45 or newer, and `rystic compose --frozen run` in `run` needs 0.0.46. |
 | `stack-file` | no | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. With neither this nor `compose-file`, the action runs `rystic compose` with the `rystic.yaml` in `working-directory`. |
 | `compose-file` | no | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. Set this or `stack-file`, not both. |
@@ -130,7 +156,7 @@ permissions:
 
 It sends the outcome, the failing step, the run's length, up to the last 65,536 characters of the test command's output and `results.json` (left out when the upload would pass 1 MB). The test command's output then also goes to a file, with stderr joined to stdout. A post that fails is a warning in the log and never fails the job. Pull requests from forks get no OIDC token, and runs started by `pull_request_target` or `workflow_run` are refused, so neither gets a check.
 
-GitHub masks secrets in the job's log, but not in the copy the action sends. Before sending, the action replaces with `***` each value of 8 or more characters, and each non-blank line of one, as printed or trimmed, of 8 or more characters, held by an environment variable whose name has `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `LICENSE`, `AUTH`, `COOKIE` or `SESSION` in it. A secret under another name stays as printed, so the check shows the end of the test output only for private and internal repositories. On a public repository it links to the job's log instead.
+GitHub masks secrets in the job's log, but not in the copy the action sends. Before sending, the action replaces with `***` its own credential: the key or license you gave it, in each form it masks in the log, or the key it got for the run. It also replaces each value of 8 or more characters, and each non-blank line of one, as printed or trimmed, of 8 or more characters, held by an environment variable whose name has `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `LICENSE`, `AUTH`, `COOKIE` or `SESSION` in it. A secret under another name stays as printed, so the check shows the end of the test output only for private and internal repositories. On a public repository it links to the job's log instead.
 
 Every job of a run that posts updates the same check, and the check keeps the worst outcome among them, so a passing matrix leg never hides a failing one. Two workflows that both post on one commit each get a `Shipyard` check, and GitHub shows the later one.
 
@@ -153,12 +179,16 @@ With `rystic compose`, your Compose services reach the vendors' hosts through th
 
 The logs may name your license's holder and expiry date, never the license or the key. On a public repository, anyone who can see the run can download them.
 
-**Pull requests from forks.** GitHub gives a pull request from a fork no secrets, and Dependabot's pull requests none of your Actions secrets, so the action fails at its first step: `neither license nor token is set`. Skip the step for them:
+**Pull requests from forks.** GitHub gives a pull request from a fork no secrets and no OIDC token, and Dependabot's pull requests none of your Actions secrets, so the action fails at its first step: `neither license nor token is set`. Skip the step for them:
 
 ```yaml
       - uses: Rystic-Inc/rystic-action@v1
         if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
 ```
+
+**`the exchange at https://www.rystic.ai/api/github/exchange refused the job's OIDC token`.** The rest of the line is rystic.ai's reason. `not_linked` means the Shipyard installation is not linked to a Rystic organization yet: link it at the URL the line ends with. `repo_not_installed` means the installation does not cover this repository: add the repository to it in GitHub's settings, under **Settings → Applications** for your account or **Settings → GitHub Apps** for an organization. `plan` means your plan does not cover CI runs. `installation_gone` or `installation_suspended` means the App was removed from the repository or suspended. `event_refused` means the run was started by `pull_request_target` or `workflow_run`. A run that was rate limited already asked again before failing.
+
+**`the exchange at https://www.rystic.ai/api/github/exchange failed (HTTP 5xx)`**, or **`could not reach`** it. rystic.ai was unavailable. After a 502, 503, 504 or no answer, the action already asked again twice before failing. Run the job again, or set a `token` to run without the exchange.
 
 **`docker login to registry.rystic.ai refused the token`** (or `the license`). The key was revoked, or the license expired or was replaced. Store a current one in the secret.
 
