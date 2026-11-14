@@ -888,6 +888,10 @@ assert "redact-exchanged: the key is not sent" jq -e --arg k "$EX_KEY" '(.log_ta
 assert "redact-exchanged: post removes the key" [ ! -e "$WORK/state-redact-exchanged/vars/exchanged_key" ]
 post_flow redact-token INPUT_RUN="echo \"calling with $FAKE_TOKEN now\"" INPUT_TOKEN="$FAKE_TOKEN" -- INPUT_TOKEN="$FAKE_TOKEN"
 assert "redact-token: the token input is not sent" jq -e --arg k "$FAKE_TOKEN" '(.log_tail | contains($k) | not) and (.log_tail | contains("calling with *** now"))' "$WORK/shipyard-body"
+# A token wrapped over lines, which check joins, goes joined too.
+WRAPPED_TOKEN=$(printf '%s' "$FAKE_TOKEN" | fold -w 20)
+post_flow redact-token-wrapped INPUT_RUN="echo \"calling with $FAKE_TOKEN now\"" INPUT_TOKEN="$WRAPPED_TOKEN" -- INPUT_TOKEN="$WRAPPED_TOKEN"
+assert "redact-token-wrapped: the joined token is not sent" jq -e '.log_tail == "calling with *** now\n"' "$WORK/shipyard-body"
 post_flow redact-license INPUT_RUN="echo 'license $FAKE_LICENSE sig c2lnbmF0dXJlLXNlY3JldA b64 $FAKE_LICENSE_B64'" INPUT_LICENSE="$WRAPPED_B64" -- INPUT_LICENSE="$WRAPPED_B64"
 assert "redact-license: no form of the license input is sent" jq -e '.log_tail == "license *** sig *** b64 ***\n"' "$WORK/shipyard-body"
 # The post step is given the inputs, so it knows what to leave out.

@@ -24,7 +24,8 @@
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
 # API key: the license or token input, else RYSTIC_LICENSE or RYSTIC_TOKEN,
-# else a key the exchange gives. Only login and up get it.
+# else a key the exchange gives. Only login and up use it; post gets it only
+# to leave it out of what it sends.
 # The steps share $RYSTIC_ACTION_STATE (default $RUNNER_TEMP/rystic-action).
 set -euo pipefail
 

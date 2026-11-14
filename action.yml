@@ -69,8 +69,9 @@ outputs:
     description: The path of the run's results.json, also uploaded as the artifact <logs name>-results.
     value: ${{ steps.report.outputs.results }}
 
-# check saves the inputs for the later steps, and only login and up get the
+# check saves the inputs for the later steps, and only login and up use the
 # license or token; with neither, login trades the job's OIDC token for a key.
+# post gets them only to leave them out of the test output it sends.
 # The logs, their upload, the teardown, the report, its upload and the post
 # run once check passed, whatever failed or was cancelled after it. The logs go up before the teardown, in case it hangs; the results,
 # which rystic compose down writes, go up after it as an artifact of their own,
