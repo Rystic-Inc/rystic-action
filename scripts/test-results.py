@@ -35,7 +35,7 @@ MAX_NAME = 1000
 MAX_SCAN = 64 << 10
 MAX_REPORT_BYTES = 64 << 20
 # A stack frame in a dependency or the runtime, never the test's own place.
-LIBRARY = re.compile(r"(^|/)(node_modules|site-packages|dist-packages|vendor|\.venv|venv|hostedtoolcache)/|^(/usr/lib/|/usr/local/lib/|/usr/local/go/|/usr/local/bundle/|node:)|/gems/")
+LIBRARY = re.compile(r"(^|/)(node_modules|site-packages|dist-packages|vendor|\.venv|venv|hostedtoolcache)/|^(/usr/lib/|/usr/local/lib/|/usr/local/go/|/usr/local/bundle/|node:)|/gems/[^/]+-[0-9][^/]*/")
 # path:line, as pytest, Go, Vitest and the at-lines of Node and Java print it.
 FRAME = re.compile(r"(?P<path>(?:[A-Za-z]:)?[^\s:()'\"<>\[\]`]{1,300}\.[A-Za-z][A-Za-z0-9]{0,5}):(?P<line>\d{1,7})(?::\d+)?")
 PY_FRAME = re.compile(r'File "(?P<path>[^"]{1,300})", line (?P<line>\d{1,7})')

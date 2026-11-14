@@ -481,8 +481,10 @@ rm -f "$JREPO"/reports/*
 # A file attribute under internal/ or /usr/src/app is the test's own; a stack frame under /usr/lib is not.
 mkdir -p "$JREPO/internal/pay" && printf 'x\n' >"$JREPO/internal/pay/pay_test.py" && git -C "$JREPO" add internal
 mkdir -p "$JREPO/pkg" && printf 'x\n' >"$JREPO/pkg/panic.go" && git -C "$JREPO" add pkg
-printf '<testsuite><testcase name="g"><failure>/usr/local/go/src/runtime/panic.go:770</failure></testcase></testsuite>' >"$JREPO/reports/go-runtime.xml"
-assert "junit-go-runtime: a Go toolchain frame is no file" jq -e '.failures[0].file == null' <<<"$(read_reports 'reports/*.xml')"
+mkdir -p "$JREPO/gems/billing" && printf 'x\n' >"$JREPO/gems/billing/charge_test.rb" && git -C "$JREPO" add gems
+printf '<testsuite><testcase name="g"><failure>/usr/local/go/src/runtime/panic.go:770</failure></testcase><testcase name="r"><failure>/usr/src/app/gems/billing/charge_test.rb:12</failure></testcase></testsuite>' >"$JREPO/reports/go-runtime.xml"
+assert "junit-toolchain: a Go toolchain frame is no file, the app's own gems/ is" \
+  jq -e '[.failures[].file] == [null, "gems/billing/charge_test.rb"]' <<<"$(read_reports 'reports/*.xml')"
 rm -f "$JREPO"/reports/*
 printf '<testsuite><testcase name="a" file="internal/pay/pay_test.py"><failure message="m"/></testcase><testcase name="b" file="/usr/src/app/tests/test_billing.py"><failure message="m"/></testcase><testcase name="c"><failure>File "/usr/lib/python3.12/src/billing.test.js", line 3</failure></testcase></testsuite>' >"$JREPO/reports/paths.xml"
 assert "junit-paths: the test's own file under internal/ and /usr/src/app, no stdlib frame" \
