@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0">
+	<testsuite tests="2" failures="1" time="0.004" name="example.com/app/billing" timestamp="2026-11-13T00:00:00Z">
+		<testcase classname="example.com/app/billing" name="TestRefund" time="0.000"></testcase>
+		<testcase classname="example.com/app/billing" name="TestCharge" time="0.000">
+			<failure message="Failed" type="">=== RUN   TestCharge&#xA;    charge_test.go:7: charge: got 402, want 200&#xA;--- FAIL: TestCharge (0.00s)&#xA;</failure>
+		</testcase>
+	</testsuite>
+</testsuites>

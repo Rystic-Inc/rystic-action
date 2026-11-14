@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="2" failures="1" errors="0" time="0.003685375">
+    <testsuite name="vt/billing.spec.ts" timestamp="2026-11-13T00:00:00" hostname="runner" tests="2" failures="1" errors="0" skipped="0" time="0.003685375">
+        <testcase classname="vt/billing.spec.ts" name="signs in" time="0.000710125">
+        </testcase>
+        <testcase classname="vt/billing.spec.ts" name="charges the card" time="0.002415625">
+            <failure message="expected 402 to be 200 // Object.is equality" type="AssertionError">
+AssertionError: expected 402 to be 200 // Object.is equality
+
+- Expected
++ Received
+
+- 200
++ 402
+
+ ❯ vt/billing.spec.ts:8:15
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>

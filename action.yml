@@ -53,6 +53,10 @@ inputs:
     description: The name of the logs artifact. Defaults to rystic-logs-<job>-<random>, a new name each time.
     required: false
     default: ''
+  test-results:
+    description: The JUnit XML reports your tests write, as globs or directories relative to working-directory, separated by spaces, such as reports/*.xml. The results name each failing test, its file and its line from them. Needs python3 on the runner. Optional.
+    required: false
+    default: ''
   post-results:
     description: 'Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a check and a pull request comment. Needs the App installed and `permissions: id-token: write`.'
     required: false
@@ -95,6 +99,7 @@ runs:
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
         INPUT_POST_RESULTS: ${{ inputs.post-results }}
+        INPUT_TEST_RESULTS: ${{ inputs.test-results }}
     - id: install
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
