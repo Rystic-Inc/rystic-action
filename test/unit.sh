@@ -480,6 +480,10 @@ assert "junit-unlocated: no file it cannot find, or cannot tell apart" \
 rm -f "$JREPO"/reports/*
 # A file attribute under internal/ or /usr/src/app is the test's own; a stack frame under /usr/lib is not.
 mkdir -p "$JREPO/internal/pay" && printf 'x\n' >"$JREPO/internal/pay/pay_test.py" && git -C "$JREPO" add internal
+mkdir -p "$JREPO/pkg" && printf 'x\n' >"$JREPO/pkg/panic.go" && git -C "$JREPO" add pkg
+printf '<testsuite><testcase name="g"><failure>/usr/local/go/src/runtime/panic.go:770</failure></testcase></testsuite>' >"$JREPO/reports/go-runtime.xml"
+assert "junit-go-runtime: a Go toolchain frame is no file" jq -e '.failures[0].file == null' <<<"$(read_reports 'reports/*.xml')"
+rm -f "$JREPO"/reports/*
 printf '<testsuite><testcase name="a" file="internal/pay/pay_test.py"><failure message="m"/></testcase><testcase name="b" file="/usr/src/app/tests/test_billing.py"><failure message="m"/></testcase><testcase name="c"><failure>File "/usr/lib/python3.12/src/billing.test.js", line 3</failure></testcase></testsuite>' >"$JREPO/reports/paths.xml"
 assert "junit-paths: the test's own file under internal/ and /usr/src/app, no stdlib frame" \
   jq -e '[.failures[].file] == ["internal/pay/pay_test.py", "tests/test_billing.py", null]' <<<"$(read_reports 'reports/*.xml')"
@@ -511,6 +515,12 @@ SUB='report' STATE_OF=junit-check run_case junit-report "${OK_STEPS[@]}" OUTCOME
 assert "junit-report: passes" [ "$rc" = 0 ]
 assert "junit-report: the tests are in results.json" \
   jq -e '.outcome == "failed" and .tests.failed == 3 and .tests.failures[0].file == "tests/test_billing.py"' "$WORK/state-junit-check/results.json"
+# Thirty long failures make more JSON than one argument may hold on Linux.
+rm -f "$JREPO"/reports/*
+python3 -c 'print("<testsuite>" + "".join(f"<testcase name=\"t{i}\"><failure>" + "\u00e9" * 4500 + "</failure></testcase>" for i in range(30)) + "</testsuite>")' >"$JREPO/reports/big.xml"
+SUB='report' STATE_OF=junit-check run_case junit-report-big "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "junit-report-big: passes" [ "$rc" = 0 ]
+assert "junit-report-big: all thirty in results.json" jq -e '.tests.failed == 30' "$WORK/state-junit-check/results.json"
 printf '%s' 4000000000 >"$WORK/state-junit-check/vars/test_started"
 SUB='report' STATE_OF=junit-check run_case junit-report-stale "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "junit-report-stale: no tests from before the run" jq -e 'has("tests") | not' "$WORK/state-junit-check/results.json"
@@ -683,11 +693,11 @@ assert "post-redacts-indented: redacted with its indent" jq -e '.log_tail == "go
 test_log <"$WORK/post-test.log"
 # A failing test's message and details lose the same secrets, and one the reader cut short.
 cp "$WORK/state-post-check/results.json" "$WORK/results.keep"
-jq '. + {tests: {total: 1, failed: 1, failures: [{name: "t", message: "got sk_live_abcdef123456", details: "at x\nsk_live_abcdef123456\nend sk_live_abc"}]}}' \
+jq '. + {tests: {total: 1, failed: 1, failures: [{name: "test_with_sk_live", message: "got sk_live_abcdef123456", details: ("at x\nsk_live_abcdef123456\n" + ("y" * 3970) + "end sk_live_abc")}]}}' \
   "$WORK/results.keep" >"$WORK/state-post-check/results.json"
 post_case post-redacts-tests 200 '{"check_run_url":"u"}' "${OIDC[@]}" STRIPE_SECRET_KEY=sk_live_abcdef123456
 assert "post-redacts-tests: in the message and details, and a cut end" \
-  jq -e '.results.tests.failures[0] | .message == "got ***" and .details == "at x\n***\nend ***" and .name == "t"' "$WORK/shipyard-body"
+  jq -e '.results.tests.failures[0] | .message == "got ***" and (.details | startswith("at x\n***\n") and endswith("end ***")) and .name == "test_with_sk_live"' "$WORK/shipyard-body"
 cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
 
 # Only the end of a long test log goes, and a results file too large to send is left out.

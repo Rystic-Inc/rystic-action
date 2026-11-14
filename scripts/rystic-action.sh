@@ -483,7 +483,7 @@ cmd_down() {
 # ones, and writes them to $STATE/results.json, the step outputs and the job
 # summary.
 cmd_report() {
-  local outcome=passed failing='' pair mode cli='' results='' fresh='' tests out=$STATE/results.json
+  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$STATE/results.json
   for pair in "install:${OUTCOME_INSTALL:-}" "login:${OUTCOME_LOGIN:-}" "up:${OUTCOME_UP:-}" "start:${OUTCOME_START:-}" "run:${OUTCOME_RUN:-}"; do
     [ "${pair#*:}" != success ] || continue
     failing=${pair%%:*}
@@ -506,9 +506,10 @@ cmd_report() {
     fi
   fi
   results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
-  tests=$(report_tests)
-  jq --arg o "$outcome" --arg s "$failing" --argjson tests "$tests" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}
-    + (if $tests == null then {} else {tests: $tests} end)' <<<"$results" >"$out"
+  # A file, not an argument: Linux caps one argument at 128 KiB.
+  report_tests >"$STATE/tests.json"
+  jq --arg o "$outcome" --arg s "$failing" --slurpfile tests "$STATE/tests.json" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}
+    + (if $tests[0] == null then {} else {tests: $tests[0]} end)' <<<"$results" >"$out"
   # Each teardown replaces the file whole, so the outcome joins this run's counts only.
   if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
     echo "::warning title=rystic-action::the outcome could not be added to $cli"
@@ -689,13 +690,15 @@ post_payload() {
       | select(length >= 8)]
       | unique | sort_by(-length) as $secrets
     | def redact: reduce $secrets[] as $s (.; split($s) | join("***"));
-    # The reader cut each text, maybe inside a secret: an end that starts one goes too.
-    def cutend: reduce $secrets[] as $s (.; . as $t
+    # A text the reader cut at its cap may end inside a secret: an end that starts one goes too.
+    def cutend($cut): if $cut | not then . else reduce $secrets[] as $s (.; . as $t
       | ([range(4; $s | length) | select(. as $k | $t | endswith($s[:$k]))] | max) as $k
-      | if $k then $t[:-$k] + "***" else $t end);
+      | if $k then $t[:-$k] + "***" else $t end) end;
     ($r[0] | if (.tests.failures | type) == "array"
       then .tests.failures |= map(if type == "object"
-        then with_entries(if .value | type == "string" then .value |= (redact | cutend) else . end) else . end)
+        then with_entries(if .value | type == "string"
+          then (if .key == "details" then 4000 else 1000 end) as $cap
+            | .value |= ((length >= $cap) as $cut | redact | cutend($cut)) else . end) else . end)
       else . end) as $results
     | ($log | redact)
     | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
