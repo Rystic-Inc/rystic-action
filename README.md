@@ -188,7 +188,7 @@ The logs may name your license's holder and expiry date, never the license or th
 
 **`the exchange at https://www.rystic.ai/api/github/exchange refused the job's OIDC token`.** The rest of the line is rystic.ai's reason. `not_linked` means the Shipyard installation is not linked to a Rystic organization yet: link it at the URL the line ends with. `repo_not_installed` means the installation does not cover this repository: add the repository to it in GitHub's settings, under **Settings → Applications** for your account or **Settings → GitHub Apps** for an organization. `plan` means your plan does not cover CI runs. `installation_gone` or `installation_suspended` means the App was removed from the repository or suspended. `event_refused` means the run was started by `pull_request_target` or `workflow_run`. A run that was rate limited already asked again before failing.
 
-**`the exchange at https://www.rystic.ai/api/github/exchange failed (HTTP 5xx)`**, or **`could not reach`** it. rystic.ai was unavailable, and the action already asked again twice before failing. Run the job again, or set a `token` to run without the exchange.
+**`the exchange at https://www.rystic.ai/api/github/exchange failed (HTTP 5xx)`**, or **`could not reach`** it. rystic.ai was unavailable. After a 502, 503, 504 or no answer, the action already asked again twice before failing. Run the job again, or set a `token` to run without the exchange.
 
 **`docker login to registry.rystic.ai refused the token`** (or `the license`). The key was revoked, or the license expired or was replaced. Store a current one in the secret.
 
