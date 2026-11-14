@@ -53,6 +53,10 @@ inputs:
     description: The name of the logs artifact. Defaults to rystic-logs-<job>-<random>, a new name each time.
     required: false
     default: ''
+  free-disk:
+    description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) before the stack builds, freeing about 20 to 30 GB. Self-hosted runners, custom images and container jobs are left as they are.'
+    required: false
+    default: 'true'
   post-results:
     description: 'Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a check and a pull request comment. Needs the App installed and `permissions: id-token: write`.'
     required: false
@@ -96,6 +100,12 @@ runs:
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
         INPUT_POST_RESULTS: ${{ inputs.post-results }}
+        INPUT_FREE_DISK: ${{ inputs.free-disk }}
+    # A failed clean-up leaves the disk as it is, never a failed test run.
+    - id: disk
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" disk'
     - id: install
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'

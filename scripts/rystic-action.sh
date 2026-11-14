@@ -3,6 +3,9 @@
 #
 #   check     validates the inputs and the credential's shape, masks the
 #             credential, and saves the other inputs for the later steps
+#   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
+#             image preinstalls that no stack uses, in the background; up
+#             waits for it before it builds
 #   install   installs the rystic CLI at rystic-version and puts it on PATH
 #   login     with no credential set, trades the job's OIDC token for a key;
 #             then logs Docker in to registry.rystic.ai with the credential
@@ -50,7 +53,15 @@ EXCHANGE_MAX_WAIT=30
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
 POST_MAX_BYTES=1000000
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK'
+# What GitHub's hosted Linux image preinstalls that no stack uses: the Android
+# SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
+# the toolchains a setup action put on PATH or in the environment.
+FREE_DISK_DIRS='/usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup'
+# The most disk waits for the deletion before it leaves the rest to up, and
+# the most up waits for it.
+FREE_DISK_WAIT=${RYSTIC_FREE_DISK_WAIT:-45}
+FREE_DISK_UP_WAIT=600
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
 
@@ -212,6 +223,10 @@ cmd_check_inputs() {
   if [ "$INPUT_STRICT" = true ] && [ "$mode" = rystic-compose ]; then
     die "strict applies to a stack-file. With rystic compose, rystic.yaml holds the policy: set gateway: {strict: true} there."
   fi
+  case ${INPUT_FREE_DISK:=true} in
+    true | false) ;;
+    *) die "free-disk must be true or false, not $INPUT_FREE_DISK" ;;
+  esac
   case ${INPUT_POST_RESULTS:=false} in
     true | false) ;;
     *) die "post-results must be true or false, not $INPUT_POST_RESULTS" ;;
@@ -264,6 +279,126 @@ compose_project() {
     return
   fi
   printf '%s' "rystic-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}-${GITHUB_RUN_ATTEMPT:-1}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-'
+}
+
+# disk_free: the free space on the runner's root disk, in GB.
+disk_free() { df -Pk "${RYSTIC_FREE_DISK_ROOT:-/}" | awk 'NR == 2 { printf "%.1f GB", $4 / 1048576 }'; }
+
+# disk_named: one path a line, each a value or PATH entry of the environment
+# that the image's own /etc/environment does not set in that variable, or a
+# word of start or run: what a setup action or the job put there.
+disk_named() {
+  local root=${RYSTIC_FREE_DISK_ROOT:-}
+  { env; printf '%s\n%s\n' "$(input START)" "$(input RUN)" | tr '[:blank:]' '\n'; } |
+    awk -v base="$root/etc/environment" '
+      # The image names a path by a variable, so NAME=path is the key: the
+      # same path in another variable, such as DOTNET_ROOT, is the job'"'"'s.
+      function each(line, f, parts, n, i, name) {
+        name = ""
+        if (match(line, /^[A-Za-z_][A-Za-z0-9_]*=/)) { name = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1) }
+        gsub(/"/, "", line)
+        n = split(line, parts, ":")
+        for (i = 1; i <= n; i++) {
+          sub(/\/+$/, "", parts[i])
+          if (parts[i] == "") continue
+          if (f) image[name parts[i]] = 1
+          else if (!((name parts[i]) in image)) print parts[i]
+        }
+      }
+      BEGIN { while ((getline line < base) > 0) each(line, 1) }
+      { each($0, 0) }'
+}
+
+# disk_kept PATH: a path disk_named names lies at or under PATH.
+disk_kept() { awk -v p="$1" '$0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' "$STATE/disk-named"; }
+
+# disk_targets: what disk deletes, one path a line: the fixed directories and
+# the hosted tool cache's toolchains, but for each one the job names.
+disk_targets() {
+  local root=${RYSTIC_FREE_DISK_ROOT:-} dir ver cache
+  disk_named >"$STATE/disk-named"
+  for dir in $FREE_DISK_DIRS; do
+    [ -e "$root$dir" ] && ! disk_kept "$root$dir" && printf '%s\n' "$root$dir"
+  done
+  cache=$root${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}
+  cache=${cache%/}
+  for dir in "$cache"/*/; do
+    dir=${dir%/}
+    [ -d "$dir" ] || continue
+    if ! disk_kept "$dir"; then
+      printf '%s\n' "$dir"
+      continue
+    fi
+    for ver in "$dir"/*/; do
+      ver=${ver%/}
+      [ -d "$ver" ] && ! disk_kept "$ver" && printf '%s\n' "$ver"
+    done
+  done
+  return 0
+}
+
+cmd_disk() {
+  if [ "$(input FREE_DISK)" != true ]; then
+    note "free-disk is false: leaving the runner's disk as it is"
+    return
+  fi
+  # GitHub's own Ubuntu images set ImageOS; a larger runner's custom image
+  # need not, and a container job runs in the job's container, not on the host.
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "${RUNNER_OS:-}" != Linux ] ||
+    [[ ${ImageOS:-} != ubuntu* ]] || [ -f "${RYSTIC_FREE_DISK_ROOT:-}/.dockerenv" ]; then
+    note "not a GitHub-hosted Linux runner on GitHub's own image: leaving its disk as it is"
+    return
+  fi
+  local sudo targets
+  read -ra sudo <<<"${RYSTIC_FREE_DISK_SUDO-sudo -n}"
+  if [ "${#sudo[@]}" -gt 0 ] && ! "${sudo[@]}" true 2>/dev/null; then
+    note "no passwordless sudo: leaving the runner's disk as it is"
+    return
+  fi
+  targets=$(disk_targets)
+  note "free disk before: $(disk_free)"
+  if [ -z "$targets" ]; then
+    note "nothing preinstalled to delete"
+    return
+  fi
+  printf '%s\n' "$targets" >"$STATE/disk-targets"
+  note "deleting: $(tr '\n' ' ' <"$STATE/disk-targets")"
+  # In the background, eight at a time and a level down, so the biggest tree
+  # (the Android SDK) splits; its own session and no shared output, so the
+  # step ends without it. up waits for its done file before it builds.
+  # Its own done file, so a deletion an earlier use of the action left
+  # running never marks this one done.
+  local done_file
+  done_file=$STATE/disk-done-$$-$RANDOM
+  state_set disk_done "$done_file"
+  state_set disk pending
+  # shellcheck disable=SC2016 # the inner bash expands these
+  local script='
+    while IFS= read -r t; do
+      find "$t" -mindepth 1 -maxdepth 2 -print0 2>/dev/null
+    done <"$1" | xargs -0 -n 16 -P 8 "${@:3}" rm -rf
+    while IFS= read -r t; do "${@:3}" rm -rf "$t"; done <"$1"
+    touch "$2"'
+  if command -v setsid >/dev/null; then
+    setsid bash -c "$script" disk "$STATE/disk-targets" "$done_file" ${sudo[@]+"${sudo[@]}"} >"$STATE/disk.log" 2>&1 </dev/null &
+  else
+    bash -c "$script" disk "$STATE/disk-targets" "$done_file" ${sudo[@]+"${sudo[@]}"} >"$STATE/disk.log" 2>&1 </dev/null &
+  fi
+  disk_wait "$FREE_DISK_WAIT" || note "still deleting after ${FREE_DISK_WAIT}s: up waits for the rest before it builds"
+}
+
+# disk_wait SECONDS: waits for disk's deletion, and logs the free disk after it.
+# Fails when it is still running at SECONDS.
+disk_wait() {
+  [ "$(state_get disk)" = pending ] || return 0
+  local i=0
+  while [ ! -f "$(state_get disk_done)" ]; do
+    [ "$i" -lt "$1" ] || return 1
+    sleep 1
+    i=$((i + 1))
+  done
+  state_set disk finished
+  note "free disk after: $(disk_free)"
 }
 
 cmd_install() {
@@ -386,6 +521,7 @@ exchange_key() {
 
 cmd_up() {
   local file project timeout secret
+  disk_wait "$FREE_DISK_UP_WAIT" || note "the disk clean-up is still running after ${FREE_DISK_UP_WAIT}s: building anyway"
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   secret=$(credential_secret)
   # Post, which runs last, needs the key to leave it out of what it sends.
@@ -785,7 +921,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | install | login | up | start | wait | test | logs | down | report | post) "cmd_$1" ;;
+  check | disk | install | login | up | start | wait | test | logs | down | report | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|install|login|up|start|wait|test|logs|down|report|post" ;;
+  *) die "usage: rystic-action.sh check|disk|install|login|up|start|wait|test|logs|down|report|post" ;;
 esac
