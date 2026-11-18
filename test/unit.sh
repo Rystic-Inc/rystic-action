@@ -305,6 +305,22 @@ assert "rystic-compose-logs: passes" [ "$rc" = 0 ]
 assert "rystic-compose-logs: lists the services" grep -qx 'compose ps -a' "$WORK/rc/rystic-args"
 assert "rystic-compose-logs: writes their logs" grep -qF 'a service log line' "$WORK/state-rystic-compose-up-state/logs/compose.log"
 assert "rystic-compose-logs: under the run's project" grep -q 'project=rystic-42-test-1' "$WORK/rc/rystic-env"
+assert "rystic-compose-logs: no scenario-logs folder without one" [ ! -e "$WORK/state-rystic-compose-up-state/logs/scenario-logs" ]
+# A failed scenario's service logs, in folders with nested and spaced names, ride in the logs folder.
+SL=$WORK/app/.rystic/scenario-logs
+mkdir -p "$SL/checkout flow/nested" "$SL/plain"
+echo "web line" >"$SL/checkout flow/web.log"
+echo "deep line" >"$SL/checkout flow/nested/db.log"
+echo "plain line" >"$SL/plain/api.log"
+rm -f "$WORK/rc/"*
+SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-scenario-logs "$FC" "$RC_OUT"
+OUTL=$WORK/state-rystic-compose-up-state/logs/scenario-logs
+assert "rystic-compose-scenario-logs: passes" [ "$rc" = 0 ]
+assert "rystic-compose-scenario-logs: copies a spaced scenario folder" grep -qx 'web line' "$OUTL/checkout flow/web.log"
+assert "rystic-compose-scenario-logs: copies nested folders" grep -qx 'deep line' "$OUTL/checkout flow/nested/db.log"
+assert "rystic-compose-scenario-logs: copies each scenario" grep -qx 'plain line' "$OUTL/plain/api.log"
+assert "rystic-compose-scenario-logs: keeps compose.log" grep -qF 'a service log line' "$WORK/state-rystic-compose-up-state/logs/compose.log"
+rm -rf "$SL"
 rm -f "$WORK/rc/"*
 SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down "$FC" "$RC_OUT" FAKE_RESULTS='{"schema":1}'
 assert "rystic-compose-down: passes" [ "$rc" = 0 ]

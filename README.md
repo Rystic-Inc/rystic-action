@@ -175,6 +175,7 @@ With `rystic compose`, your Compose services reach the vendors' hosts through th
 - `rystic/*.log`: each simulator's log, and `rystic/gateway/*.log` for the gateway's, with a stack file.
 - `rystic-ps.txt`: the simulators that were running, with a stack file.
 - `compose.log`: `docker compose ps` and every service's log, with a Compose file or `rystic compose`.
+- `scenario-logs/<scenario>/<service>.log`: each failed scenario's service logs from when it began, with `rystic compose`.
 
 [The results](#the-results) are an artifact of their own, `<logs name>-results`, uploaded after the teardown.
 
