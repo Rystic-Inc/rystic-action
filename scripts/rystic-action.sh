@@ -685,7 +685,7 @@ cmd_logs() {
     # Only a folder this run wrote: a kept workspace may hold an older run's.
     local sl
     sl=$(dirname "$file")/.rystic/scenario-logs
-    [ ! "$sl" -nt "$STATE/up-started" ] || cp -R "$sl" "$LOGS/scenario-logs" || true
+    [ -d "$sl" ] && ! [ "$sl" -ot "$STATE/up-started" ] && { cp -R "$sl" "$LOGS/scenario-logs" || true; }
   fi
   # The simulators' logs, and the gateway's under gateway/.
   if [ -d "$RYSTIC_HOME/run" ]; then
