@@ -682,10 +682,10 @@ cmd_logs() {
   if rystic_compose_ran; then
     (workdir && export COMPOSE_PROJECT_NAME=$project &&
       { rystic compose ps -a; echo; rystic compose logs --no-color --timestamps; }) >"$LOGS/compose.log" 2>&1 || true
-    # Each failed scenario's service logs, which results.json names.
+    # Only a folder this run wrote: a kept workspace may hold an older run's.
     local sl
     sl=$(dirname "$file")/.rystic/scenario-logs
-    [ ! -d "$sl" ] || cp -R "$sl" "$LOGS/scenario-logs" || true
+    [ ! "$sl" -nt "$STATE/up-started" ] || cp -R "$sl" "$LOGS/scenario-logs" || true
   fi
   # The simulators' logs, and the gateway's under gateway/.
   if [ -d "$RYSTIC_HOME/run" ]; then

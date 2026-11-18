@@ -320,6 +320,10 @@ assert "rystic-compose-scenario-logs: copies a spaced scenario folder" grep -qx 
 assert "rystic-compose-scenario-logs: copies nested folders" grep -qx 'deep line' "$OUTL/checkout flow/nested/db.log"
 assert "rystic-compose-scenario-logs: copies each scenario" grep -qx 'plain line' "$OUTL/plain/api.log"
 assert "rystic-compose-scenario-logs: keeps compose.log" grep -qF 'a service log line' "$WORK/state-rystic-compose-up-state/logs/compose.log"
+# A folder older than this run's up is a kept workspace's leftover, and stays out.
+rm -rf "$WORK/state-rystic-compose-up-state/logs/scenario-logs"
+touch -t 200001010000 "$SL" && SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-scenario-logs-stale "$FC" "$RC_OUT"
+assert "rystic-compose-scenario-logs-stale: leaves it out" [ ! -e "$OUTL" ]
 rm -rf "$SL"
 rm -f "$WORK/rc/"*
 SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down "$FC" "$RC_OUT" FAKE_RESULTS='{"schema":1}'
