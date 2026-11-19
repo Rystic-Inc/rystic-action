@@ -57,6 +57,10 @@ inputs:
     description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) before the stack builds, freeing about 20 to 30 GB. Self-hosted runners, custom images and container jobs are left as they are.'
     required: false
     default: 'true'
+  github-token:
+    description: 'The token that finds the base commit''s earlier scenario results on a pull request. The default, the job''s own token, needs `permissions: actions: read`.'
+    required: false
+    default: ${{ github.token }}
   post-results:
     description: 'Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a check and a pull request comment. Needs the App installed and `permissions: id-token: write`.'
     required: false
@@ -126,6 +130,13 @@ runs:
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
+    # Best effort: the base commit's earlier scenario results, for the CLI to compare with.
+    - id: baseline
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" baseline'
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
     - id: start
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
@@ -166,6 +177,21 @@ runs:
         path: ${{ runner.temp }}/rystic-action/results.json
         if-no-files-found: ignore
         retention-days: 7
+    # Keeps a push's or a same-repository pull request's scenario results as its tree's baseline.
+    - id: save
+      if: always() && steps.check.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" save'
+    - if: always() && steps.save.outputs.name != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.save.outputs.name }}
+        path: ${{ runner.temp }}/rystic-action/baseline/results.json
+        if-no-files-found: ignore
+        retention-days: 90
+        overwrite: true
     # A failed post is a warning in the log, never a failed test run.
     - if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true'
       continue-on-error: true

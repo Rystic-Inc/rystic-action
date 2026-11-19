@@ -45,9 +45,11 @@ The job fails when the test command fails.
 
    Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
 5. On a pull request, fetches the base commit (`git fetch --no-tags --depth=1 origin <base sha>`), which `actions/checkout`'s default depth leaves out, so `rystic compose scenarios` can tell whether the pull request changes your app. It is best effort: a fetch that fails is a notice in the log and never fails the run, and a push runs no fetch.
+   Then, with `rystic compose`, it looks up [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) and writes them to `.rystic/baseline.json` for `rystic compose scenarios` to compare with.
 6. Starts your app with `start` in the background, then waits for `wait-for` to answer.
 7. Runs `run`. Its exit status is the step's.
 8. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
+   On a push, or a pull request from the repository itself, it keeps the run's scenario results as [the baseline](#scenarios-compared-with-the-base-commit) for later pull requests.
 9. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which posts a check and a pull request comment.
 
 ## The credential
@@ -102,6 +104,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
 | `free-disk` | no | `true` | On a GitHub-hosted Linux runner, delete what the image preinstalls that a stack doesn't use before the stack builds: the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, keeping any toolchain a setup action put on `PATH` or in the environment, or that `start` or `run` names. That frees about 20–30 GB of the runner's 14 GB free, which a large app's images and the simulators' can fill. The log shows the free disk before and after. Self-hosted runners, custom images and container jobs are left as they are. Set `false` if a later step uses one of the image's own toolchains, such as its .NET, without a setup action. |
 | `post-results` | no | `false` | Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a `Shipyard` check and a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
+| `github-token` | no | `${{ github.token }}` | The token that finds [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) on a pull request. The job's own token needs `permissions: actions: read`. |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
 `start` and `run` get the step's own `env:`, the `rystic` CLI on `PATH`, and `RYSTIC_HOME` pointing at the stack, so `rystic ps`, `rystic reset` and `rystic logs` work in them. With a `compose-file`, they also get `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so `docker compose exec` reaches the stack. With `rystic compose`, they get `COMPOSE_PROJECT_NAME`, so `rystic compose exec` and `rystic compose reset` reach the stack.
@@ -144,6 +147,30 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
 - With `rystic compose scenarios`, `app_tests` holds your app's own test result and `scenarios.results` each scenario's. The job summary then shows two lines, one for the app's tests and one for the scenarios, and names each failing scenario with what the simulator run found: a Rystic issue, flaky or failed.
 - A reader ignores keys it does not know, and refuses another `schema`.
+
+## Scenarios compared with the base commit
+
+A scenario that fails on a pull request may have failed before the change too. To tell the two apart, `rystic compose scenarios` compares each failing scenario with the same scenario's result on the pull request's base commit.
+
+- **Keeping results.** After a push, or a pull request from the repository itself, with `rystic compose scenarios` in `run`, the action uploads the run's `results.json` as the artifact `rystic-baseline-<tree>-<dir>`, kept 90 days. `<tree>` is the tested commit's tree hash (`git rev-parse HEAD^{tree}`), and `<dir>` is the first 12 hex digits of the SHA-256 of `working-directory`'s path in the repository (`.` for the root), so two apps in one repository each keep their own. A pull request's run tests the merge of its branch into the base branch, so a squash merge of the pull request finds that run's results. A pull request from a fork keeps nothing.
+- **Finding them.** On a pull request, before the tests run, the action asks GitHub for the newest unexpired `rystic-baseline-<tree>-<dir>` of the base commit's tree and the same `working-directory`, from this repository's own runs only, never a fork's. It writes `.rystic/baseline.json` beside `.rystic/results.json`: the results it found, with the commit, event and run they came from, or why there are none:
+
+  | Cause | What it means |
+  |---|---|
+  | `no_permission` | The workflow cannot read the repository's runs. Add `actions: read` to its `permissions`. |
+  | `expired` | The base commit's results passed their 90 days. |
+  | `no_run` | No run of this repository kept results for the base commit's tree, or they could not be read. |
+  | `not_fetched` | The base commit was not fetched, so its tree is unknown. |
+
+  Without a baseline, a failing scenario shows as inconclusive, never as broken by the change. The lookup never fails the run; each case is a notice in the log.
+
+The lookup uses the job's own token, which needs this permission:
+
+```yaml
+permissions:
+  contents: read
+  actions: read
+```
 
 ## A check and a comment from Shipyard
 

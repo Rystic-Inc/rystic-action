@@ -539,6 +539,197 @@ SUB=base run_case base-no-git PATH="$WORK/brokengit:$PATH" GITHUB_EVENT_NAME=pul
 assert "base-no-git: passes" [ "$rc" = 0 ]
 assert "base-no-git: says so" grep -q '^::notice' <<<"$out"
 
+# --- the baseline: the base commit's earlier results, and this run's saved ------------
+# A git that answers for the trees, and a curl that serves the API's answers from
+# files and records its arguments and its config on stdin.
+mkdir -p "$WORK/bgit" "$WORK/bcurl" "$WORK/bout"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'case "$*" in' \
+  '  *--show-toplevel*) echo "$PWD" ;;' \
+  '  *--show-prefix*) echo "${FAKE_PREFIX:-}" ;;' \
+  '  *cat-file*) [ -n "${FAKE_HAS_COMMIT:-}" ] || exit 1 ;;' \
+  '  *"HEAD^{tree}"*) echo "$FAKE_HEAD_TREE" ;;' \
+  '  *"rev-parse"*"^{tree}"*) echo "$FAKE_BASE_TREE" ;;' \
+  '  *) exit 1 ;;' \
+  'esac' >"$WORK/bgit/git"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'o=/dev/stdout url=""' \
+  'while [ $# -gt 0 ]; do case $1 in -o) o=$2; shift ;; http*) url=$1 ;; esac; echo "$1" >>"$FAKE_OUT/curl-args"; shift; done' \
+  'cat >>"$FAKE_OUT/curl-config"' \
+  'echo "$url" >>"$FAKE_OUT/curl-urls"' \
+  'case $url in' \
+  '  *"/actions/artifacts?"*) [ -z "${FAKE_CURL_EXIT:-}" ] || { printf 000; exit "$FAKE_CURL_EXIT"; }; cat "$FAKE_LIST" >"$o"; printf "%s" "${FAKE_LIST_STATUS:-200}" ;;' \
+  '  *"/actions/runs/"*) cat "$FAKE_RUN" >"$o"; printf 200 ;;' \
+  '  *"/zip") cp "$FAKE_ZIP" "$o"; printf 200 ;;' \
+  '  *) printf 404 ;;' \
+  'esac' >"$WORK/bcurl/curl"
+chmod +x "$WORK/bgit/git" "$WORK/bcurl/curl"
+BASE_TREE=1111111111111111111111111111111111111111
+HEAD_TREE=2222222222222222222222222222222222222222
+# dir_key DIR: the first 12 hex of the SHA-256 of the repository-relative working directory.
+dir_key() { python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "$1"; }
+ROOT_KEY=$(dir_key .)
+GH_TOKEN_VALUE=ghs_thejobstokenvalue0123456789
+artifact() { # artifact ID CREATED HEAD_REPO_ID EXPIRED RUN_ID
+  printf '{"id":%s,"name":"rystic-baseline-%s","expired":%s,"created_at":"%s","archive_download_url":"https://api.github.com/repos/o/r/actions/artifacts/%s/zip","workflow_run":{"id":%s,"repository_id":1001,"head_repository_id":%s,"head_sha":"sha-of-run-%s"}}' \
+    "$1" "$BASE_TREE" "$4" "$2" "$1" "$5" "$3" "$5"
+}
+printf '{"total_count":3,"artifacts":[%s,%s,%s]}' "$(artifact 13 2026-11-01T00:00:00Z 1001 false 499)" \
+  "$(artifact 12 2026-11-12T00:00:00Z 2002 false 502)" "$(artifact 11 2026-11-10T00:00:00Z 1001 false 501)" >"$WORK/list-found.json"
+printf '{"total_count":1,"artifacts":[%s]}' "$(artifact 12 2026-11-12T00:00:00Z 2002 false 502)" >"$WORK/list-fork.json"
+printf '{"total_count":2,"artifacts":[%s,%s]}' "$(artifact 12 2026-11-12T00:00:00Z 2002 false 502)" "$(artifact 13 2026-11-01T00:00:00Z 1001 true 499)" >"$WORK/list-expired.json"
+printf '{"total_count":0,"artifacts":[]}' >"$WORK/list-none.json"
+printf '{"total_count":1,"artifacts":[' >"$WORK/list-malformed.json"
+printf '{"message":"Resource not accessible by integration"}' >"$WORK/list-403.json"
+printf '{"id":501,"event":"push","html_url":"https://github.com/o/r/actions/runs/501","head_sha":"sha-of-run-501"}' >"$WORK/run-501.json"
+BASE_RESULTS='{"schema":1,"simulators":[],"gateway":{"tallied":false},"scenarios":{"results":[{"name":"refund","status":"pass"}]}}'
+mkdir -p "$WORK/zipsrc"
+printf '%s' "$BASE_RESULTS" >"$WORK/zipsrc/results.json"
+printf 'x' >"$WORK/zipsrc/other.txt"
+python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z: z.write(sys.argv[2], "results.json")
+with zipfile.ZipFile(sys.argv[3], "w") as z: z.write(sys.argv[4], "other.txt")' \
+  "$WORK/good.zip" "$WORK/zipsrc/results.json" "$WORK/no-results.zip" "$WORK/zipsrc/other.txt"
+pr_event() { # pr_event FILE EVENT_HEAD_REPO_ID
+  printf '{"pull_request":{"base":{"sha":"%s"},"head":{"repo":{"id":%s}}},"repository":{"id":1001,"full_name":"o/r"}}' "$BASE_SHA" "$2" >"$1"
+}
+pr_event "$WORK/event-pr.json" 1001
+pr_event "$WORK/event-fork-pr.json" 2002
+printf '{"ref":"refs/heads/main","repository":{"id":1001,"full_name":"o/r"}}' >"$WORK/event-push.json"
+BASELINE=$WORK/app/.rystic/baseline.json
+# baseline_case NAME LIST VAR=VALUE...: looks up the baseline on a pull request,
+# the API listing the file LIST.
+baseline_case() {
+  local name=$1 list=$2
+  shift 2
+  rm -f "$BASELINE" "$WORK/bout/"*
+  SUB=baseline STATE_OF=rystic-compose-up-state run_case "$name" PATH="$WORK/bgit:$WORK/bcurl:$PATH" FAKE_OUT="$WORK/bout" \
+    FAKE_LIST="$list" FAKE_RUN="$WORK/run-501.json" FAKE_ZIP="$WORK/good.zip" FAKE_HAS_COMMIT=1 \
+    FAKE_BASE_TREE="$BASE_TREE" FAKE_HEAD_TREE="$HEAD_TREE" GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event-pr.json" \
+    GITHUB_REPOSITORY=o/r GITHUB_API_URL=https://api.github.com GITHUB_SERVER_URL=https://github.com \
+    INPUT_GITHUB_TOKEN="$GH_TOKEN_VALUE" "$@"
+}
+missing_is() { jq -e --arg c "$1" '(keys == ["missing"]) and .missing.cause == $c and (.missing.reason | type == "string" and length > 0)' "$BASELINE" >/dev/null; }
+
+baseline_case baseline-found "$WORK/list-found.json"
+assert "baseline-found: passes" [ "$rc" = 0 ]
+assert "baseline-found: lists the base tree's artifacts by name" grep -qF "/repos/o/r/actions/artifacts?name=rystic-baseline-$BASE_TREE-$ROOT_KEY&" "$WORK/bout/curl-urls"
+assert "baseline-found: the newest of the repository's own runs, never the fork's newer one" grep -qF '/actions/artifacts/11/zip' "$WORK/bout/curl-urls"
+assert "baseline-found: writes the baseline with that run's results" jq -e --arg t "$BASE_TREE" --argjson r "$BASE_RESULTS" \
+  '.baseline.tree == $t and .baseline.commit == "sha-of-run-501" and .baseline.event == "push"
+   and .baseline.run_url == "https://github.com/o/r/actions/runs/501" and .baseline.results == $r and (has("missing") | not)' "$BASELINE"
+assert "baseline-found: the token goes on stdin, never in the arguments" bash -c '! grep -qF "$1" "$2" && grep -qF "$1" "$3"' _ "$GH_TOKEN_VALUE" "$WORK/bout/curl-args" "$WORK/bout/curl-config"
+assert "baseline-found: never prints the token" bash -c '! grep -qF "$1" <<<"$2"' _ "$GH_TOKEN_VALUE" "$out"
+assert "baseline-found: every call has a time limit" grep -qx -- '--max-time' "$WORK/bout/curl-args"
+assert "baseline-found: each call retries at most once, so the lookup stays short" \
+  bash -c '[ "$(grep -A1 -x -- --retry "$1" | grep -vx -- --retry | grep -vx -- -- | sort -u)" = 1 ]' _ "$WORK/bout/curl-args"
+baseline_case baseline-pull_request_target "$WORK/list-found.json" GITHUB_EVENT_NAME=pull_request_target
+assert "baseline-pull_request_target: writes the baseline" jq -e '.baseline.commit == "sha-of-run-501"' "$BASELINE"
+
+baseline_case baseline-fork-only "$WORK/list-fork.json"
+assert "baseline-fork-only: passes" [ "$rc" = 0 ]
+assert "baseline-fork-only: a fork's run is no baseline" missing_is no_run
+assert "baseline-fork-only: downloads nothing" bash -c '! grep -q "/zip$" "$1"' _ "$WORK/bout/curl-urls"
+assert "baseline-fork-only: a notice" grep -q '^::notice' <<<"$out"
+
+baseline_case baseline-none "$WORK/list-none.json"
+assert "baseline-none: no run" missing_is no_run
+
+baseline_case baseline-expired "$WORK/list-expired.json"
+assert "baseline-expired: passes" [ "$rc" = 0 ]
+assert "baseline-expired: expired" missing_is expired
+
+baseline_case baseline-403 "$WORK/list-403.json" FAKE_LIST_STATUS=403
+assert "baseline-403: passes" [ "$rc" = 0 ]
+assert "baseline-403: no permission" missing_is no_permission
+assert "baseline-403: names the permission" jq -e '.missing.reason | contains("actions: read")' "$BASELINE"
+assert "baseline-403: no error annotation" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
+
+baseline_case baseline-500 "$WORK/list-403.json" FAKE_LIST_STATUS=502
+assert "baseline-500: passes, as no run" bash -c '[ "$1" = 0 ]' _ "$rc"
+assert "baseline-500: no run" missing_is no_run
+
+baseline_case baseline-404 "$WORK/list-403.json" FAKE_LIST_STATUS=404
+assert "baseline-404: no run, since the repository itself was not found" missing_is no_run
+assert "baseline-404: names the token's access, not actions: read" jq -e '.missing.reason | contains("actions: read") | not' "$BASELINE"
+
+baseline_case baseline-timeout "$WORK/list-found.json" FAKE_CURL_EXIT=28
+assert "baseline-timeout: passes, as no run" bash -c '[ "$1" = 0 ]' _ "$rc"
+assert "baseline-timeout: no run" missing_is no_run
+assert "baseline-timeout: one status in the reason" jq -e '.missing.reason | contains("HTTP 000)")' "$BASELINE"
+
+baseline_case baseline-no-commit "$WORK/list-found.json" FAKE_HAS_COMMIT=
+assert "baseline-no-commit: passes" [ "$rc" = 0 ]
+assert "baseline-no-commit: not fetched" missing_is not_fetched
+assert "baseline-no-commit: asks the API nothing" [ ! -e "$WORK/bout/curl-urls" ]
+
+baseline_case baseline-no-sha "$WORK/list-found.json" GITHUB_EVENT_PATH="$WORK/event-push.json"
+assert "baseline-no-sha: not fetched" missing_is not_fetched
+
+printf '{"missing":{"cause":"no_run","reason":"an earlier pull request'"'"'s"}}' >"$BASELINE"
+SUB=baseline STATE_OF=rystic-compose-up-state run_case baseline-push PATH="$WORK/bgit:$WORK/bcurl:$PATH" FAKE_OUT="$WORK/bout" \
+  FAKE_LIST="$WORK/list-found.json" GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$WORK/event-push.json" GITHUB_REPOSITORY=o/r INPUT_GITHUB_TOKEN=x
+assert "baseline-push: passes" [ "$rc" = 0 ]
+assert "baseline-push: looks nothing up, and an earlier run's file is gone" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$BASELINE" "$WORK/bout/curl-urls"
+
+baseline_case baseline-malformed "$WORK/list-malformed.json"
+assert "baseline-malformed: passes" [ "$rc" = 0 ]
+assert "baseline-malformed: no run" missing_is no_run
+
+baseline_case baseline-zip-without-results "$WORK/list-found.json" FAKE_ZIP="$WORK/no-results.zip"
+assert "baseline-zip-without-results: passes" [ "$rc" = 0 ]
+assert "baseline-zip-without-results: no run" missing_is no_run
+
+printf 'not a zip' >"$WORK/not.zip"
+baseline_case baseline-bad-zip "$WORK/list-found.json" FAKE_ZIP="$WORK/not.zip"
+assert "baseline-bad-zip: passes, as no run" bash -c '[ "$1" = 0 ] && jq -e ".missing.cause == \"no_run\"" "$2" >/dev/null' _ "$rc" "$BASELINE"
+
+# A stack file has no rystic compose to read a baseline: nothing is looked up.
+rm -f "$WORK/bout/"*
+STATE_OF=report-stack-state SUB=baseline run_case baseline-stack PATH="$WORK/bgit:$WORK/bcurl:$PATH" FAKE_OUT="$WORK/bout" \
+  GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event-pr.json" GITHUB_REPOSITORY=o/r INPUT_GITHUB_TOKEN=x
+assert "baseline-stack: passes and asks nothing" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$WORK/bout/curl-urls"
+
+# save_case NAME EVENT_NAME EVENT_FILE RESULTS: runs save after a run whose results were RESULTS.
+SAVED=$WORK/state-rystic-compose-up-state/baseline/results.json
+save_case() {
+  local name=$1 ev=$2 file=$3 results=$4
+  shift 4
+  rm -f "$WORK/output-$name" "$SAVED"
+  printf '%s' "$results" >"$RESULTS_OUT"
+  SUB=save STATE_OF=rystic-compose-up-state run_case "$name" PATH="$WORK/bgit:$PATH" FAKE_HEAD_TREE="$HEAD_TREE" \
+    GITHUB_EVENT_NAME="$ev" GITHUB_EVENT_PATH="$file" GITHUB_OUTPUT="$WORK/output-$name" "$@"
+}
+WITH_SCENARIOS='{"schema":1,"simulators":[],"gateway":{"tallied":false},"scenarios":{"results":[{"name":"x","status":"fail","label":null}]},"outcome":"failed","failing_step":"run"}'
+save_case save-push push "$WORK/event-push.json" "$WITH_SCENARIOS"
+assert "save-push: passes" [ "$rc" = 0 ]
+assert "save-push: names the artifact for HEAD's tree" grep -qxF "name=rystic-baseline-$HEAD_TREE-$ROOT_KEY" "$WORK/output-save-push"
+assert "save-push: keeps the results as results.json" jq -e --argjson r "$WITH_SCENARIOS" '. == $r' "$SAVED"
+save_case save-pr pull_request "$WORK/event-pr.json" "$WITH_SCENARIOS"
+assert "save-pr: a pull request from the repository itself saves" grep -qxF "name=rystic-baseline-$HEAD_TREE-$ROOT_KEY" "$WORK/output-save-pr"
+save_case save-fork pull_request "$WORK/event-fork-pr.json" "$WITH_SCENARIOS"
+assert "save-fork: a fork's pull request saves nothing" bash -c '[ "$1" = 0 ] && ! grep -q "^name=rystic-baseline" "$2" 2>/dev/null && [ ! -e "$3" ]' _ "$rc" "$WORK/output-save-fork" "$SAVED"
+save_case save-target pull_request_target "$WORK/event-pr.json" "$WITH_SCENARIOS"
+assert "save-target: pull_request_target saves nothing" bash -c '! grep -q "^name=rystic-baseline" "$1" 2>/dev/null' _ "$WORK/output-save-target"
+save_case save-no-scenarios push "$WORK/event-push.json" '{"schema":1,"simulators":[],"gateway":{"tallied":false},"outcome":"passed","failing_step":null}'
+assert "save-no-scenarios: saves nothing" bash -c '[ "$1" = 0 ] && ! grep -q "^name=rystic-baseline" "$2" 2>/dev/null' _ "$rc" "$WORK/output-save-no-scenarios"
+save_case save-no-head-repo pull_request <(printf '{"pull_request":{"head":{"repo":null}},"repository":{"id":1001}}') "$WITH_SCENARIOS"
+assert "save-no-head-repo: a deleted fork saves nothing" bash -c '! grep -q "^name=rystic-baseline" "$1" 2>/dev/null' _ "$WORK/output-save-no-head-repo"
+# Each working directory keeps its own baseline: the root and two apps of one tree never share a name.
+names=''
+for prefix in '' 'apps/a/' 'apps/b/'; do
+  dir=${prefix%/}
+  dir=${dir:-.}
+  save_case "save-dir-${dir//\//-}" push "$WORK/event-push.json" "$WITH_SCENARIOS" FAKE_PREFIX="$prefix"
+  want="rystic-baseline-$HEAD_TREE-$(dir_key "$dir")"
+  assert "save-dir $dir: names the artifact for its tree and directory" grep -qxF "name=$want" "$WORK/output-save-dir-${dir//\//-}"
+  baseline_case "baseline-dir-${dir//\//-}" "$WORK/list-found.json" FAKE_PREFIX="$prefix"
+  assert "baseline-dir $dir: looks up the same key" grep -qF "?name=rystic-baseline-$BASE_TREE-$(dir_key "$dir")&" "$WORK/bout/curl-urls"
+  names="$names$(grep '^name=' "$WORK/output-save-dir-${dir//\//-}")"$'\n'
+done
+assert "save-dir: three directories, three names" [ "$(sort -u <<<"$names" | grep -c .)" = 3 ]
+assert "action.yml: the baseline upload keeps 90 days" bash -c 'grep -A8 "rystic-baseline\|steps.save.outputs.name" "$1/action.yml" | grep -q "retention-days: 90"' _ "$ROOT"
+
 # --- the app's wait ---------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 PORT=$(free_port)

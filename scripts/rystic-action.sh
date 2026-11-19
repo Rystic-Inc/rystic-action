@@ -13,6 +13,8 @@
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
 #             working directory's rystic.yaml pins (rystic compose --frozen up)
+#   baseline  on a pull request with rystic compose, writes .rystic/baseline.json:
+#             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
 #   wait      waits for the wait-for URL to answer
 #   test      runs the run command; exits with its status
@@ -20,6 +22,8 @@
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
 #             the steps' outcomes and the results rystic compose wrote
+#   save      on a push, or a pull request from the repository itself, names
+#             the artifact that keeps this run's scenario results as a baseline
 #   post      with post-results, sends them, the end of the test's output and
 #             the run's length to the Shipyard GitHub App over the job's OIDC
 #             token; a failure is a warning, never a failed run
@@ -641,6 +645,159 @@ cmd_base() {
   return 0
 }
 
+# The baseline: rystic compose compares a pull request's scenarios with the
+# base commit's, from the results an earlier run kept as the artifact
+# rystic-baseline-<tree>-<dir>, keyed by tree so a squash merge finds its pull
+# request's own results, and by working directory so two apps in one
+# repository never share one. Only the repository's own runs count, never a fork's.
+BASELINE_PREFIX=rystic-baseline-
+
+# baseline_name TREE: the artifact name for TREE and the working directory:
+# <dir> is the first 12 hex of the SHA-256 of its path in the repository,
+# "." for the root, so any path gives a short name upload-artifact accepts.
+baseline_name() {
+  local dir sum
+  dir=$( (workdir && git rev-parse --show-prefix) 2>/dev/null) || return 1
+  dir=${dir%/}
+  dir=${dir:-.}
+  if command -v sha256sum >/dev/null; then sum=$(printf '%s' "$dir" | sha256sum)
+  elif command -v shasum >/dev/null; then sum=$(printf '%s' "$dir" | shasum -a 256)
+  else return 1; fi
+  [[ $sum =~ ^[0-9a-f]{64} ]] || return 1
+  printf '%s%s-%s\n' "$BASELINE_PREFIX" "$1" "${sum:0:12}"
+}
+
+# baseline_missing CAUSE REASON: writes .rystic/baseline.json saying why there
+# is no baseline, with a notice.
+baseline_missing() {
+  echo "::notice title=rystic-action::no baseline for the scenarios: $2"
+  jq -n --arg c "$1" --arg r "$2" '{missing: {cause: $c, reason: $r}}' >"$BASELINE_FILE" ||
+    echo "::notice title=rystic-action::$BASELINE_FILE could not be written"
+}
+
+# api_get URL OUT [SECONDS]: GETs URL with the job's token, given on stdin,
+# following redirects to the download's host, which gets no token; prints the
+# HTTP status, 000 for none.
+api_get() {
+  local code
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "${INPUT_GITHUB_TOKEN:-}" |
+    curl -sS -L --max-time "${3:-20}" --retry 1 --max-filesize 52428800 --config - \
+      -H 'Accept: application/vnd.github+json' -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || true
+  printf '%s' "${code:0:3}" | grep -x '[0-9][0-9][0-9]' || echo 000
+}
+
+# cmd_baseline: on a pull request with rystic compose, finds the base commit's
+# saved results and writes .rystic/baseline.json beside the CLI's results:
+# the baseline, or why there is none. Never fails the run.
+cmd_baseline() {
+  [ "$(state_get mode)" = rystic-compose ] || return 0
+  local dir sha tree name repo_id api status list pick run_id dl=$STATE/baseline-dl
+  dir=$(dirname "$(state_get file)")/.rystic
+  BASELINE_FILE=$dir/baseline.json
+  # A kept workspace's file from an earlier pull request is never this run's.
+  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) rm -f "$BASELINE_FILE" 2>/dev/null || true; return 0 ;; esac
+  if ! { mkdir -p "$dir" && rm -f "$BASELINE_FILE"; }; then
+    echo "::notice title=rystic-action::$dir could not be written, so no baseline was looked up"
+    return 0
+  fi
+  sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || sha=''
+  if ! [[ $sha =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] ||
+    ! tree=$( (workdir && GIT_NO_LAZY_FETCH=1 git cat-file -e "$sha^{commit}" && git rev-parse --verify -q "$sha^{tree}") 2>/dev/null) ||
+    ! [[ $tree =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    baseline_missing not_fetched "The pull request's base commit was not fetched, so its earlier results could not be looked up."
+    return 0
+  fi
+  if ! name=$(baseline_name "$tree"); then
+    baseline_missing no_run "The working directory's place in the repository could not be read, so the base commit's earlier results could not be looked up."
+    return 0
+  fi
+  repo_id=$(jq -r '.repository.id // empty' "$GITHUB_EVENT_PATH" 2>/dev/null) || repo_id=''
+  repo_id=${repo_id:-${GITHUB_REPOSITORY_ID:-}}
+  if ! [[ $repo_id =~ ^[0-9]+$ ]] || [ -z "${GITHUB_REPOSITORY:-}" ]; then
+    baseline_missing no_run "The run does not name its repository, so the base commit's earlier results could not be looked up."
+    return 0
+  fi
+  api=${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY
+  rm -rf "$dl" && mkdir -p "$dl"
+  status=$(api_get "$api/actions/artifacts?name=$name&per_page=100" "$dl/list.json")
+  case $status in
+    401 | 403)
+      baseline_missing no_permission "The workflow cannot read this repository's earlier runs: add actions: read to its permissions."
+      return 0
+      ;;
+    404)
+      baseline_missing no_run "GitHub found no repository $GITHUB_REPOSITORY that the github-token input can see."
+      return 0
+      ;;
+    2??) ;;
+    *)
+      baseline_missing no_run "GitHub did not list the earlier runs' results (HTTP $status)."
+      return 0
+      ;;
+  esac
+  # The newest unexpired artifact of a run in this repository from this repository.
+  if ! list=$(jq -ce --argjson id "$repo_id" '[.artifacts[] | objects
+      | select(.workflow_run.repository_id == $id and .workflow_run.head_repository_id == $id)]
+      | {live: (map(select(.expired == false)) | sort_by(.created_at) | reverse), expired: map(select(.expired != false)) | length}' "$dl/list.json" 2>/dev/null); then
+    baseline_missing no_run "GitHub's list of the earlier runs' results could not be read."
+    return 0
+  fi
+  if ! pick=$(jq -ce '.live[0] // empty' <<<"$list"); then
+    if [ "$(jq -r .expired <<<"$list")" != 0 ]; then
+      baseline_missing expired "The results of the base commit's earlier run have expired."
+    else
+      baseline_missing no_run "No earlier run of this repository kept results for the base commit."
+    fi
+    return 0
+  fi
+  run_id=$(jq -r '.workflow_run.id // empty' <<<"$pick")
+  status=$(api_get "$(jq -r '.archive_download_url // empty' <<<"$pick")" "$dl/artifact.zip" 60)
+  if [[ $status != 2?? ]] || ! unzip -p "$dl/artifact.zip" results.json >"$dl/results.json" 2>/dev/null ||
+    ! jq -e 'type == "object"' "$dl/results.json" >/dev/null 2>&1; then
+    baseline_missing no_run "The base commit's earlier results could not be read."
+    rm -rf "$dl"
+    return 0
+  fi
+  # The run's event and page; a run that cannot be read leaves them null.
+  [[ $run_id =~ ^[0-9]+$ ]] && [[ $(api_get "$api/actions/runs/$run_id" "$dl/run.json") == 2?? ]] &&
+    jq -e 'type == "object"' "$dl/run.json" >/dev/null 2>&1 || echo '{}' >"$dl/run.json"
+  if jq -n --arg tree "$tree" --argjson pick "$pick" --slurpfile run "$dl/run.json" --slurpfile results "$dl/results.json" \
+    '{baseline: {tree: $tree, commit: ($pick.workflow_run.head_sha // $run[0].head_sha),
+      event: $run[0].event, run_url: $run[0].html_url, results: $results[0]}}' >"$BASELINE_FILE"; then
+    note "baseline for the scenarios: the results of $(jq -r '.baseline.run_url // .baseline.commit' "$BASELINE_FILE")"
+  else
+    baseline_missing no_run "The base commit's earlier results could not be read."
+  fi
+  rm -rf "$dl"
+}
+
+# cmd_save: after a push run, or a pull request run from the repository
+# itself, names the artifact that keeps this run's scenario results as the
+# baseline of its tree, and copies them for its upload. A fork's are never kept.
+cmd_save() {
+  local tree name out=$STATE/baseline/results.json
+  rm -rf "$STATE/baseline"
+  case ${GITHUB_EVENT_NAME:-} in
+    push) ;;
+    pull_request)
+      jq -e '(.repository.id | type == "number") and .pull_request.head.repo.id == .repository.id' "${GITHUB_EVENT_PATH:-/dev/null}" >/dev/null 2>&1 || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  jq -e '.scenarios | type == "object"' "$STATE/results.json" >/dev/null 2>&1 || return 0
+  if ! tree=$( (workdir && git rev-parse --verify -q 'HEAD^{tree}') 2>/dev/null) || ! [[ $tree =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo "::notice title=rystic-action::no git commit was found, so this run's results are not kept as a baseline"
+    return 0
+  fi
+  mkdir -p "$STATE/baseline" && cp "$STATE/results.json" "$out" || return 0
+  if ! name=$(baseline_name "$tree"); then
+    echo "::notice title=rystic-action::the working directory's place in the repository could not be read, so this run's results are not kept as a baseline"
+    return 0
+  fi
+  [ -z "${GITHUB_OUTPUT:-}" ] || printf 'name=%s\n' "$name" >>"$GITHUB_OUTPUT"
+  note "keeping this run's scenario results as $name"
+}
+
 cmd_start() {
   if [ -n "$(input START)" ]; then
     mkdir -p "$LOGS"
@@ -967,7 +1124,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | disk | install | login | up | base | start | wait | test | logs | down | report | post) "cmd_$1" ;;
+  check | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|disk|install|login|up|base|start|wait|test|logs|down|report|post" ;;
+  *) die "usage: rystic-action.sh check|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post" ;;
 esac
