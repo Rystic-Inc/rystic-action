@@ -557,7 +557,7 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'cat >>"$FAKE_OUT/curl-config"' \
   'echo "$url" >>"$FAKE_OUT/curl-urls"' \
   'case $url in' \
-  '  *"/actions/artifacts?"*) cat "$FAKE_LIST" >"$o"; printf "%s" "${FAKE_LIST_STATUS:-200}" ;;' \
+  '  *"/actions/artifacts?"*) [ -z "${FAKE_CURL_EXIT:-}" ] || { printf 000; exit "$FAKE_CURL_EXIT"; }; cat "$FAKE_LIST" >"$o"; printf "%s" "${FAKE_LIST_STATUS:-200}" ;;' \
   '  *"/actions/runs/"*) cat "$FAKE_RUN" >"$o"; printf 200 ;;' \
   '  *"/zip") cp "$FAKE_ZIP" "$o"; printf 200 ;;' \
   '  *) printf 404 ;;' \
@@ -617,6 +617,8 @@ assert "baseline-found: writes the baseline with that run's results" jq -e --arg
 assert "baseline-found: the token goes on stdin, never in the arguments" bash -c '! grep -qF "$1" "$2" && grep -qF "$1" "$3"' _ "$GH_TOKEN_VALUE" "$WORK/bout/curl-args" "$WORK/bout/curl-config"
 assert "baseline-found: never prints the token" bash -c '! grep -qF "$1" <<<"$2"' _ "$GH_TOKEN_VALUE" "$out"
 assert "baseline-found: every call has a time limit" grep -qx -- '--max-time' "$WORK/bout/curl-args"
+assert "baseline-found: each call retries at most once, so the lookup stays short" \
+  bash -c '[ "$(grep -A1 -x -- --retry "$1" | grep -vx -- --retry | grep -vx -- -- | sort -u)" = 1 ]' _ "$WORK/bout/curl-args"
 baseline_case baseline-pull_request_target "$WORK/list-found.json" GITHUB_EVENT_NAME=pull_request_target
 assert "baseline-pull_request_target: writes the baseline" jq -e '.baseline.commit == "sha-of-run-501"' "$BASELINE"
 
@@ -643,6 +645,15 @@ baseline_case baseline-500 "$WORK/list-403.json" FAKE_LIST_STATUS=502
 assert "baseline-500: passes, as no run" bash -c '[ "$1" = 0 ]' _ "$rc"
 assert "baseline-500: no run" missing_is no_run
 
+baseline_case baseline-404 "$WORK/list-403.json" FAKE_LIST_STATUS=404
+assert "baseline-404: no run, since the repository itself was not found" missing_is no_run
+assert "baseline-404: names the token's access, not actions: read" jq -e '.missing.reason | contains("actions: read") | not' "$BASELINE"
+
+baseline_case baseline-timeout "$WORK/list-found.json" FAKE_CURL_EXIT=28
+assert "baseline-timeout: passes, as no run" bash -c '[ "$1" = 0 ]' _ "$rc"
+assert "baseline-timeout: no run" missing_is no_run
+assert "baseline-timeout: one status in the reason" jq -e '.missing.reason | contains("HTTP 000)")' "$BASELINE"
+
 baseline_case baseline-no-commit "$WORK/list-found.json" FAKE_HAS_COMMIT=
 assert "baseline-no-commit: passes" [ "$rc" = 0 ]
 assert "baseline-no-commit: not fetched" missing_is not_fetched
@@ -651,9 +662,11 @@ assert "baseline-no-commit: asks the API nothing" [ ! -e "$WORK/bout/curl-urls" 
 baseline_case baseline-no-sha "$WORK/list-found.json" GITHUB_EVENT_PATH="$WORK/event-push.json"
 assert "baseline-no-sha: not fetched" missing_is not_fetched
 
-baseline_case baseline-push "$WORK/list-found.json" GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$WORK/event-push.json"
+printf '{"missing":{"cause":"no_run","reason":"an earlier pull request'"'"'s"}}' >"$BASELINE"
+SUB=baseline STATE_OF=rystic-compose-up-state run_case baseline-push PATH="$WORK/bgit:$WORK/bcurl:$PATH" FAKE_OUT="$WORK/bout" \
+  FAKE_LIST="$WORK/list-found.json" GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$WORK/event-push.json" GITHUB_REPOSITORY=o/r INPUT_GITHUB_TOKEN=x
 assert "baseline-push: passes" [ "$rc" = 0 ]
-assert "baseline-push: looks nothing up and writes no file" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$BASELINE" "$WORK/bout/curl-urls"
+assert "baseline-push: looks nothing up, and an earlier run's file is gone" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$BASELINE" "$WORK/bout/curl-urls"
 
 baseline_case baseline-malformed "$WORK/list-malformed.json"
 assert "baseline-malformed: passes" [ "$rc" = 0 ]

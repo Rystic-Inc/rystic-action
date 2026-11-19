@@ -659,23 +659,27 @@ baseline_missing() {
     echo "::notice title=rystic-action::$BASELINE_FILE could not be written"
 }
 
-# api_get URL OUT: GETs URL with the job's token, given on stdin, following
-# redirects to the download's host, which gets no token; prints the HTTP status.
+# api_get URL OUT [SECONDS]: GETs URL with the job's token, given on stdin,
+# following redirects to the download's host, which gets no token; prints the
+# HTTP status, 000 for none.
 api_get() {
-  printf 'header = "Authorization: Bearer %s"\n' "${INPUT_GITHUB_TOKEN:-}" |
-    curl -sS -L --max-time "${3:-30}" --retry 2 --max-filesize 52428800 --config - \
-      -H 'Accept: application/vnd.github+json' -o "$2" -w '%{http_code}' "$1" 2>/dev/null || echo 000
+  local code
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "${INPUT_GITHUB_TOKEN:-}" |
+    curl -sS -L --max-time "${3:-20}" --retry 1 --max-filesize 52428800 --config - \
+      -H 'Accept: application/vnd.github+json' -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || true
+  printf '%s' "${code:0:3}" | grep -x '[0-9][0-9][0-9]' || echo 000
 }
 
 # cmd_baseline: on a pull request with rystic compose, finds the base commit's
 # saved results and writes .rystic/baseline.json beside the CLI's results:
 # the baseline, or why there is none. Never fails the run.
 cmd_baseline() {
-  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) return 0 ;; esac
   [ "$(state_get mode)" = rystic-compose ] || return 0
   local dir sha tree repo_id api status list pick run_id dl=$STATE/baseline-dl
   dir=$(dirname "$(state_get file)")/.rystic
   BASELINE_FILE=$dir/baseline.json
+  # A kept workspace's file from an earlier pull request is never this run's.
+  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) rm -f "$BASELINE_FILE" 2>/dev/null || true; return 0 ;; esac
   if ! { mkdir -p "$dir" && rm -f "$BASELINE_FILE"; }; then
     echo "::notice title=rystic-action::$dir could not be written, so no baseline was looked up"
     return 0
@@ -697,8 +701,12 @@ cmd_baseline() {
   rm -rf "$dl" && mkdir -p "$dl"
   status=$(api_get "$api/actions/artifacts?name=$BASELINE_PREFIX$tree&per_page=100" "$dl/list.json")
   case $status in
-    401 | 403 | 404)
+    401 | 403)
       baseline_missing no_permission "The workflow cannot read this repository's earlier runs: add actions: read to its permissions."
+      return 0
+      ;;
+    404)
+      baseline_missing no_run "GitHub found no repository $GITHUB_REPOSITORY that the github-token input can see."
       return 0
       ;;
     2??) ;;
@@ -723,7 +731,7 @@ cmd_baseline() {
     return 0
   fi
   run_id=$(jq -r '.workflow_run.id // empty' <<<"$pick")
-  status=$(api_get "$(jq -r '.archive_download_url // empty' <<<"$pick")" "$dl/artifact.zip" 120)
+  status=$(api_get "$(jq -r '.archive_download_url // empty' <<<"$pick")" "$dl/artifact.zip" 60)
   if [[ $status != 2?? ]] || ! unzip -p "$dl/artifact.zip" results.json >"$dl/results.json" 2>/dev/null ||
     ! jq -e 'type == "object"' "$dl/results.json" >/dev/null 2>&1; then
     baseline_missing no_run "The base commit's earlier results could not be read."
