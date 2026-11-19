@@ -481,6 +481,8 @@ assert "report-stack: outcome failed at run" jq -e '.schema == 1 and .simulators
   "$WORK/state-report-stack-state/results.json"
 assert "report-stack: no summary without GITHUB_STEP_SUMMARY, and no error" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
 
+# GitHub refuses a composite step key outside this list, and actionlint does not read action.yml.
+assert "action.yml: every step uses only keys a composite step takes" bash -c '! sed -n "/^  steps:/,\$p" "$1/action.yml" | grep -E "^(    - |      )[a-z-]+:" | sed -E "s/^ +(- )?//; s/:.*//" | grep -vxE "id|if|name|uses|with|run|env|continue-on-error|working-directory|shell"' _ "$ROOT"
 # --- a pull request's base commit ----------------------------------------------------
 # A git that records its calls, in place of the real one.
 mkdir -p "$WORK/fakegit"

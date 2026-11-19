@@ -626,13 +626,13 @@ cmd_base() {
     return 0
   fi
   # A checkout that already holds the commit stays whole: --depth=1 would cut its history.
-  if (cd "$root" && git cat-file -e "$sha^{commit}") 2>/dev/null; then
+  if (cd "$root" && GIT_NO_LAZY_FETCH=1 git cat-file -e "$sha^{commit}") 2>/dev/null; then
     note "the base commit $sha is already here"
     return 0
   fi
   local limit=()
-  ! command -v timeout >/dev/null || limit=(timeout 120)
-  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' ${limit[@]+"${limit[@]}"} \
+  if command -v timeout >/dev/null; then limit=(timeout 120); elif command -v gtimeout >/dev/null; then limit=(gtimeout 120); fi
+  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2' ${limit[@]+"${limit[@]}"} \
     git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch --no-tags --depth=1 origin "$sha" 2>&1); then
     note "fetched the base commit $sha"
   else
