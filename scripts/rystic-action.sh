@@ -580,7 +580,7 @@ cmd_up_rystic_compose() {
   : >"$STATE/up-started"
   rystic compose --frozen up -d --build --wait-timeout "$2" || rc=$?
   if [ "$rc" != 0 ]; then
-    die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. A simulator rystic.yaml lacks is added by running rystic compose up on your machine and committing rystic.yaml."
+    die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
 }
 

@@ -39,7 +39,7 @@ The job fails when the test command fails.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. With no credential set, trades the job's GitHub OIDC token for a short-lived key. Then logs Docker in to `registry.rystic.ai` with the credential.
 4. Starts the stack, one of three ways:
-   - With neither `stack-file` nor `compose-file`, it runs `rystic compose --frozen up -d --build` in `working-directory`, which must hold a `rystic.yaml`. That starts your own Compose files beside the simulators `rystic.yaml` lists, and waits for them to turn healthy. `--frozen` never changes `rystic.yaml`: when your app now needs a simulator the file lacks, the step fails and names it, and you run `rystic compose up` on your machine and commit the file.
+   - With neither `stack-file` nor `compose-file`, it runs `rystic compose --frozen up -d --build` in `working-directory`, which must hold a `rystic.yaml`. That starts your own Compose files beside the simulators `rystic.yaml` lists, and waits for them to turn healthy. `--frozen` never changes `rystic.yaml`. When your app's packages or environment variable names show it uses a service whose simulator the file lacks, the step warns, names it and starts without it: the gateway refuses every call to that service's hosts, so none reaches the real service, and `.rystic/results.json` lists the simulator under `missing_simulators`. With [the Shipyard GitHub App](#no-secret-the-shipyard-github-app) installed, the App opens a pull request that adds it to `rystic.yaml`. When nothing in the stack can refuse those calls, such as a stack with no gateway or a gateway with `egress: open`, the step fails instead and names the simulator.
    - A `stack-file` with `rystic up`.
    - A `compose-file` with `docker compose up --wait --build`.
 
@@ -227,7 +227,7 @@ The logs may name your license's holder and expiry date, never the license or th
 
 **`rystic up exited ...`.** The message after it is the CLI's own, naming the stack file's problem. `rystic up -f rystic.yaml` reproduces it on your machine.
 
-**`rystic compose up exited ...`.** The CLI's own message is in the lines above it. When it says a simulator is detected but not in `rystic.yaml`, your app now calls a vendor the file doesn't list: run `rystic compose up` on your machine and commit `rystic.yaml`. `rystic compose --frozen up` reproduces the step.
+**`rystic compose up exited ...`.** The CLI's own message is in the lines above it. When it says a simulator is detected but not in `rystic.yaml` and the stack cannot refuse every call to it, your app now uses a service the file doesn't list, and nothing in the stack can keep its calls from the real service: run `rystic compose up` on your machine and commit `rystic.yaml`. A missing simulator the stack can refuse fails nothing: the step warns and the run goes on without it. `rystic compose --frozen up` reproduces the step.
 
 **`no rystic.yaml in ...`.** With neither `stack-file` nor `compose-file`, the action runs `rystic compose` and needs a `rystic.yaml` in `working-directory`. Run `rystic compose up` on your machine and commit the file it writes, or set `working-directory` to the directory that holds it.
 

@@ -284,7 +284,7 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'echo "$*" >>"$FAKE_OUT/rystic-args"' \
   'echo "pwd=$PWD project=${COMPOSE_PROJECT_NAME:-unset} license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >>"$FAKE_OUT/rystic-env"' \
   'case " $* " in' \
-  '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && : >.rystic/docker-compose.yaml ;;' \
+  '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml, and this stack cannot refuse every call to it (it has no gateway, or its gateway sets egress: open)" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && : >.rystic/docker-compose.yaml ;;' \
   '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
   '  *" logs "*) echo "a service log line" ;;' \
   '  *" ps "*) echo "NAME STATUS" ;;' \
@@ -334,14 +334,18 @@ assert "rystic-compose-down: under the run's project" grep -q "^pwd=$WORK/app pr
 assert "rystic-compose-down: without the credential" grep -q 'license=unset token=unset' "$WORK/rc/rystic-env"
 assert "rystic-compose-down: the CLI wrote its results" [ -f "$WORK/app/.rystic/results.json" ]
 
-# An up the pin refuses fails with the CLI's own words, and down then has nothing to stop.
+# An up the CLI refuses, such as one missing a simulator the stack cannot refuse calls to,
+# fails with the CLI's own words and the fix, and down then has nothing to stop.
 mkdir -p "$WORK/app2" && touch "$WORK/app2/rystic.yaml"
 rm -f "$WORK/rc/"*
 expect_ok rystic-compose-refused-state "$T" INPUT_WORKING_DIRECTORY="$WORK/app2"
 STATE_OF=rystic-compose-refused-state SUB='up' run_case rystic-compose-refused "$T" "$FC" "$RC_OUT" FAKE_UP_EXIT=1
 assert "rystic-compose-refused: fails" [ "$rc" != 0 ]
 assert "rystic-compose-refused: says rystic compose up failed" grep -qF '::error title=rystic-action::rystic compose up exited 1' <<<"$out"
-assert "rystic-compose-refused: shows what the CLI said" grep -qF 'resend is detected but not in rystic.yaml' <<<"$out"
+assert "rystic-compose-refused: shows what the CLI said" grep -qF 'resend is detected but not in rystic.yaml, and this stack cannot refuse every call to it' <<<"$out"
+assert "rystic-compose-refused: names the fix for a simulator the stack cannot refuse calls to" \
+  grep -qF 'that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml' <<<"$out"
+assert "rystic-compose-refused: never says a missing simulator alone fails the run" bash -c '! grep -qF "is added by running rystic compose up" <<<"$1"' _ "$out"
 rm -f "$WORK/rc/"*
 SUB='down' STATE_OF=rystic-compose-refused-state run_case rystic-compose-refused-down "$FC" "$RC_OUT"
 assert "rystic-compose-refused-down: passes" [ "$rc" = 0 ]
