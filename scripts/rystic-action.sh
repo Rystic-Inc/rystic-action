@@ -647,9 +647,25 @@ cmd_base() {
 
 # The baseline: rystic compose compares a pull request's scenarios with the
 # base commit's, from the results an earlier run kept as the artifact
-# rystic-baseline-<tree>, keyed by tree so a squash merge finds its pull
-# request's own results. Only the repository's own runs count, never a fork's.
+# rystic-baseline-<tree>-<dir>, keyed by tree so a squash merge finds its pull
+# request's own results, and by working directory so two apps in one
+# repository never share one. Only the repository's own runs count, never a fork's.
 BASELINE_PREFIX=rystic-baseline-
+
+# baseline_name TREE: the artifact name for TREE and the working directory:
+# <dir> is the first 12 hex of the SHA-256 of its path in the repository,
+# "." for the root, so any path gives a short name upload-artifact accepts.
+baseline_name() {
+  local dir sum
+  dir=$( (workdir && git rev-parse --show-prefix) 2>/dev/null) || return 1
+  dir=${dir%/}
+  dir=${dir:-.}
+  if command -v sha256sum >/dev/null; then sum=$(printf '%s' "$dir" | sha256sum)
+  elif command -v shasum >/dev/null; then sum=$(printf '%s' "$dir" | shasum -a 256)
+  else return 1; fi
+  [[ $sum =~ ^[0-9a-f]{64} ]] || return 1
+  printf '%s%s-%s\n' "$BASELINE_PREFIX" "$1" "${sum:0:12}"
+}
 
 # baseline_missing CAUSE REASON: writes .rystic/baseline.json saying why there
 # is no baseline, with a notice.
@@ -675,7 +691,7 @@ api_get() {
 # the baseline, or why there is none. Never fails the run.
 cmd_baseline() {
   [ "$(state_get mode)" = rystic-compose ] || return 0
-  local dir sha tree repo_id api status list pick run_id dl=$STATE/baseline-dl
+  local dir sha tree name repo_id api status list pick run_id dl=$STATE/baseline-dl
   dir=$(dirname "$(state_get file)")/.rystic
   BASELINE_FILE=$dir/baseline.json
   # A kept workspace's file from an earlier pull request is never this run's.
@@ -691,6 +707,10 @@ cmd_baseline() {
     baseline_missing not_fetched "The pull request's base commit was not fetched, so its earlier results could not be looked up."
     return 0
   fi
+  if ! name=$(baseline_name "$tree"); then
+    baseline_missing no_run "The working directory's place in the repository could not be read, so the base commit's earlier results could not be looked up."
+    return 0
+  fi
   repo_id=$(jq -r '.repository.id // empty' "$GITHUB_EVENT_PATH" 2>/dev/null) || repo_id=''
   repo_id=${repo_id:-${GITHUB_REPOSITORY_ID:-}}
   if ! [[ $repo_id =~ ^[0-9]+$ ]] || [ -z "${GITHUB_REPOSITORY:-}" ]; then
@@ -699,7 +719,7 @@ cmd_baseline() {
   fi
   api=${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY
   rm -rf "$dl" && mkdir -p "$dl"
-  status=$(api_get "$api/actions/artifacts?name=$BASELINE_PREFIX$tree&per_page=100" "$dl/list.json")
+  status=$(api_get "$api/actions/artifacts?name=$name&per_page=100" "$dl/list.json")
   case $status in
     401 | 403)
       baseline_missing no_permission "The workflow cannot read this repository's earlier runs: add actions: read to its permissions."
@@ -755,7 +775,7 @@ cmd_baseline() {
 # itself, names the artifact that keeps this run's scenario results as the
 # baseline of its tree, and copies them for its upload. A fork's are never kept.
 cmd_save() {
-  local tree out=$STATE/baseline/results.json
+  local tree name out=$STATE/baseline/results.json
   rm -rf "$STATE/baseline"
   case ${GITHUB_EVENT_NAME:-} in
     push) ;;
@@ -770,8 +790,12 @@ cmd_save() {
     return 0
   fi
   mkdir -p "$STATE/baseline" && cp "$STATE/results.json" "$out" || return 0
-  [ -z "${GITHUB_OUTPUT:-}" ] || printf 'name=%s%s\n' "$BASELINE_PREFIX" "$tree" >>"$GITHUB_OUTPUT"
-  note "keeping this run's scenario results as $BASELINE_PREFIX$tree"
+  if ! name=$(baseline_name "$tree"); then
+    echo "::notice title=rystic-action::the working directory's place in the repository could not be read, so this run's results are not kept as a baseline"
+    return 0
+  fi
+  [ -z "${GITHUB_OUTPUT:-}" ] || printf 'name=%s\n' "$name" >>"$GITHUB_OUTPUT"
+  note "keeping this run's scenario results as $name"
 }
 
 cmd_start() {

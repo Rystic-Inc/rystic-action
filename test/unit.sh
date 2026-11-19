@@ -546,6 +546,7 @@ mkdir -p "$WORK/bgit" "$WORK/bcurl" "$WORK/bout"
 printf '%s\n' '#!/usr/bin/env bash' \
   'case "$*" in' \
   '  *--show-toplevel*) echo "$PWD" ;;' \
+  '  *--show-prefix*) echo "${FAKE_PREFIX:-}" ;;' \
   '  *cat-file*) [ -n "${FAKE_HAS_COMMIT:-}" ] || exit 1 ;;' \
   '  *"HEAD^{tree}"*) echo "$FAKE_HEAD_TREE" ;;' \
   '  *"rev-parse"*"^{tree}"*) echo "$FAKE_BASE_TREE" ;;' \
@@ -565,6 +566,9 @@ printf '%s\n' '#!/usr/bin/env bash' \
 chmod +x "$WORK/bgit/git" "$WORK/bcurl/curl"
 BASE_TREE=1111111111111111111111111111111111111111
 HEAD_TREE=2222222222222222222222222222222222222222
+# dir_key DIR: the first 12 hex of the SHA-256 of the repository-relative working directory.
+dir_key() { python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "$1"; }
+ROOT_KEY=$(dir_key .)
 GH_TOKEN_VALUE=ghs_thejobstokenvalue0123456789
 artifact() { # artifact ID CREATED HEAD_REPO_ID EXPIRED RUN_ID
   printf '{"id":%s,"name":"rystic-baseline-%s","expired":%s,"created_at":"%s","archive_download_url":"https://api.github.com/repos/o/r/actions/artifacts/%s/zip","workflow_run":{"id":%s,"repository_id":1001,"head_repository_id":%s,"head_sha":"sha-of-run-%s"}}' \
@@ -609,7 +613,7 @@ missing_is() { jq -e --arg c "$1" '(keys == ["missing"]) and .missing.cause == $
 
 baseline_case baseline-found "$WORK/list-found.json"
 assert "baseline-found: passes" [ "$rc" = 0 ]
-assert "baseline-found: lists the base tree's artifacts by name" grep -qF "/repos/o/r/actions/artifacts?name=rystic-baseline-$BASE_TREE" "$WORK/bout/curl-urls"
+assert "baseline-found: lists the base tree's artifacts by name" grep -qF "/repos/o/r/actions/artifacts?name=rystic-baseline-$BASE_TREE-$ROOT_KEY&" "$WORK/bout/curl-urls"
 assert "baseline-found: the newest of the repository's own runs, never the fork's newer one" grep -qF '/actions/artifacts/11/zip' "$WORK/bout/curl-urls"
 assert "baseline-found: writes the baseline with that run's results" jq -e --arg t "$BASE_TREE" --argjson r "$BASE_RESULTS" \
   '.baseline.tree == $t and .baseline.commit == "sha-of-run-501" and .baseline.event == "push"
@@ -689,19 +693,20 @@ assert "baseline-stack: passes and asks nothing" bash -c '[ "$1" = 0 ] && [ ! -e
 # save_case NAME EVENT_NAME EVENT_FILE RESULTS: runs save after a run whose results were RESULTS.
 SAVED=$WORK/state-rystic-compose-up-state/baseline/results.json
 save_case() {
-  local name=$1 ev=$2 file=$3
+  local name=$1 ev=$2 file=$3 results=$4
+  shift 4
   rm -f "$WORK/output-$name" "$SAVED"
-  printf '%s' "$4" >"$RESULTS_OUT"
+  printf '%s' "$results" >"$RESULTS_OUT"
   SUB=save STATE_OF=rystic-compose-up-state run_case "$name" PATH="$WORK/bgit:$PATH" FAKE_HEAD_TREE="$HEAD_TREE" \
-    GITHUB_EVENT_NAME="$ev" GITHUB_EVENT_PATH="$file" GITHUB_OUTPUT="$WORK/output-$name"
+    GITHUB_EVENT_NAME="$ev" GITHUB_EVENT_PATH="$file" GITHUB_OUTPUT="$WORK/output-$name" "$@"
 }
 WITH_SCENARIOS='{"schema":1,"simulators":[],"gateway":{"tallied":false},"scenarios":{"results":[{"name":"x","status":"fail","label":null}]},"outcome":"failed","failing_step":"run"}'
 save_case save-push push "$WORK/event-push.json" "$WITH_SCENARIOS"
 assert "save-push: passes" [ "$rc" = 0 ]
-assert "save-push: names the artifact for HEAD's tree" grep -qxF "name=rystic-baseline-$HEAD_TREE" "$WORK/output-save-push"
+assert "save-push: names the artifact for HEAD's tree" grep -qxF "name=rystic-baseline-$HEAD_TREE-$ROOT_KEY" "$WORK/output-save-push"
 assert "save-push: keeps the results as results.json" jq -e --argjson r "$WITH_SCENARIOS" '. == $r' "$SAVED"
 save_case save-pr pull_request "$WORK/event-pr.json" "$WITH_SCENARIOS"
-assert "save-pr: a pull request from the repository itself saves" grep -qxF "name=rystic-baseline-$HEAD_TREE" "$WORK/output-save-pr"
+assert "save-pr: a pull request from the repository itself saves" grep -qxF "name=rystic-baseline-$HEAD_TREE-$ROOT_KEY" "$WORK/output-save-pr"
 save_case save-fork pull_request "$WORK/event-fork-pr.json" "$WITH_SCENARIOS"
 assert "save-fork: a fork's pull request saves nothing" bash -c '[ "$1" = 0 ] && ! grep -q "^name=rystic-baseline" "$2" 2>/dev/null && [ ! -e "$3" ]' _ "$rc" "$WORK/output-save-fork" "$SAVED"
 save_case save-target pull_request_target "$WORK/event-pr.json" "$WITH_SCENARIOS"
@@ -710,6 +715,19 @@ save_case save-no-scenarios push "$WORK/event-push.json" '{"schema":1,"simulator
 assert "save-no-scenarios: saves nothing" bash -c '[ "$1" = 0 ] && ! grep -q "^name=rystic-baseline" "$2" 2>/dev/null' _ "$rc" "$WORK/output-save-no-scenarios"
 save_case save-no-head-repo pull_request <(printf '{"pull_request":{"head":{"repo":null}},"repository":{"id":1001}}') "$WITH_SCENARIOS"
 assert "save-no-head-repo: a deleted fork saves nothing" bash -c '! grep -q "^name=rystic-baseline" "$1" 2>/dev/null' _ "$WORK/output-save-no-head-repo"
+# Each working directory keeps its own baseline: the root and two apps of one tree never share a name.
+names=''
+for prefix in '' 'apps/a/' 'apps/b/'; do
+  dir=${prefix%/}
+  dir=${dir:-.}
+  save_case "save-dir-${dir//\//-}" push "$WORK/event-push.json" "$WITH_SCENARIOS" FAKE_PREFIX="$prefix"
+  want="rystic-baseline-$HEAD_TREE-$(dir_key "$dir")"
+  assert "save-dir $dir: names the artifact for its tree and directory" grep -qxF "name=$want" "$WORK/output-save-dir-${dir//\//-}"
+  baseline_case "baseline-dir-${dir//\//-}" "$WORK/list-found.json" FAKE_PREFIX="$prefix"
+  assert "baseline-dir $dir: looks up the same key" grep -qF "?name=rystic-baseline-$BASE_TREE-$(dir_key "$dir")&" "$WORK/bout/curl-urls"
+  names="$names$(grep '^name=' "$WORK/output-save-dir-${dir//\//-}")"$'\n'
+done
+assert "save-dir: three directories, three names" [ "$(sort -u <<<"$names" | grep -c .)" = 3 ]
 assert "action.yml: the baseline upload keeps 90 days" bash -c 'grep -A8 "rystic-baseline\|steps.save.outputs.name" "$1/action.yml" | grep -q "retention-days: 90"' _ "$ROOT"
 
 # --- the app's wait ---------------------------------------------------------------
