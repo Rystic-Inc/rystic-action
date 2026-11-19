@@ -123,6 +123,8 @@ runs:
         INPUT_TOKEN: ${{ inputs.token }}
     # Best effort: a pull request's base commit, for the CLI's diff; never fails.
     - id: base
+      continue-on-error: true
+      timeout-minutes: 3
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
     - id: start

@@ -625,7 +625,15 @@ cmd_base() {
     echo "::notice title=rystic-action::no git repository was found, so the base commit was not fetched"
     return 0
   fi
-  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 git fetch --no-tags --depth=1 origin "$sha" 2>&1); then
+  # A checkout that already holds the commit stays whole: --depth=1 would cut its history.
+  if (cd "$root" && git cat-file -e "$sha^{commit}") 2>/dev/null; then
+    note "the base commit $sha is already here"
+    return 0
+  fi
+  local limit=()
+  ! command -v timeout >/dev/null || limit=(timeout 120)
+  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' ${limit[@]+"${limit[@]}"} \
+    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch --no-tags --depth=1 origin "$sha" 2>&1); then
     note "fetched the base commit $sha"
   else
     echo "::notice title=rystic-action::the base commit could not be fetched ($(one_line "$err")), so the CLI treats the pull request as changing the app"
@@ -816,9 +824,9 @@ report_summary() {
     def code: tostring | gsub("[`\r\n]"; "");
     def n: if type == "number" then . else 0 end;
     def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
-    [.scenarios.results[]? | objects] as $r
+    [.scenarios | objects | .results | arrays | .[] | objects] as $r
     | (if (.app_tests | type) == "object"
-       then "\(if .app_tests.status == "pass" then "The app'"'"'s tests: passed" else "The app'"'"'s tests: failed" end)  " else empty end),
+       then "The app'"'"'s tests: \(if .app_tests.status == "pass" then "passed" elif .app_tests.status == "fail" then "failed" else "no result" end)  " else empty end),
       (if ($r | length) > 0
        then ([$r[] | select(.status == "pass")] | length) as $p | ([$r[] | select(.status == "fail")] | length) as $f
          | ([$r[] | select(.status != "pass" and .status != "fail")] | length) as $b

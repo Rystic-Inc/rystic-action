@@ -462,6 +462,11 @@ APPFAIL='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":
 report_case report-app-fail rystic-compose-up-state "$APPFAIL" "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "report-app-fail: the app's tests failed" grep -qF "The app's tests: failed" "$WORK/summary-report-app-fail"
 assert "report-app-fail: no scenarios line without scenarios" bash -c '! grep -q "^Scenarios:" "$1"' _ "$WORK/summary-report-app-fail"
+for bad in '"x"' '[]' '{"results":"x"}'; do
+  report_case report-bad-scenarios rystic-compose-up-state "{\"schema\":1,\"simulators\":[{\"name\":\"pay\"}],\"gateway\":{\"tallied\":true,\"refused_hosts\":[]},\"scenarios\":$bad,\"app_tests\":{\"status\":null}}" "${OK_STEPS[@]}" OUTCOME_RUN=success
+  assert "report-bad-scenarios $bad: the simulator table stays" grep -qF '| pay |' "$WORK/summary-report-bad-scenarios"
+  assert "report-bad-scenarios $bad: an app result with no status is no result" grep -qF "The app's tests: no result" "$WORK/summary-report-bad-scenarios"
+done
 report_case report-no-labels rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"scenarios":{"results":[{"name":"x","status":"fail"}]}}' "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "report-no-labels: no app's tests line" bash -c '! grep -q "^The app.s tests:" "$1"' _ "$WORK/summary-report-no-labels"
 assert "report-no-labels: an entry without a label is not named" bash -c '! grep -qF "x: " "$1"' _ "$WORK/summary-report-no-labels"
@@ -482,6 +487,7 @@ mkdir -p "$WORK/fakegit"
 printf '%s\n' '#!/usr/bin/env bash' \
   'case "$*" in' \
   '  *rev-parse*) echo "$PWD"; exit 0 ;;' \
+  '  *cat-file*) [ -z "${FAKE_HAS_COMMIT:-}" ] || exit 0; exit 1 ;;' \
   '  *fetch*) echo "$PWD $*" >>"$FAKE_OUT/git-fetch"; [ -z "${FAKE_FETCH_EXIT:-}" ] || { echo "fatal: server does not allow request for unadvertised object" >&2; exit "$FAKE_FETCH_EXIT"; } ;;' \
   'esac' >"$WORK/fakegit/git"
 chmod +x "$WORK/fakegit/git"
@@ -499,8 +505,11 @@ for ev in pull_request pull_request_target; do
   base_case "base-$ev" x GITHUB_EVENT_NAME="$ev"
   assert "base-$ev: passes" [ "$rc" = 0 ]
   assert "base-$ev: fetches the base sha, shallow, without tags, in the repository" \
-    grep -qxF "$WORK fetch --no-tags --depth=1 origin $BASE_SHA" "$WORK/gitout/git-fetch"
+    grep -qF "fetch --no-tags --depth=1 origin $BASE_SHA" "$WORK/gitout/git-fetch"
+  assert "base-$ev: in the repository" grep -qF "$WORK " "$WORK/gitout/git-fetch"
 done
+base_case base-have-commit x GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event-base-pull_request.json" FAKE_HAS_COMMIT=1
+assert "base-have-commit: passes and fetches nothing, so a full clone stays whole" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$WORK/gitout/git-fetch"
 printf '{"ref":"refs/heads/main"}' >"$WORK/event-base-push.json"
 base_case base-push x GITHUB_EVENT_NAME=push
 assert "base-push: passes" [ "$rc" = 0 ]
