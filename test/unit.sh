@@ -446,6 +446,33 @@ assert "report-no-count: passes" [ "$rc" = 0 ]
 assert "report-no-count: says the gateway kept no count" grep -qF 'The gateway kept no count of this run' "$WORK/summary-report-no-count"
 assert "report-no-count: writes the outcome into .rystic/results.json" jq -e '.outcome == "passed" and .gateway.tallied == false' "$WORK/app/.rystic/results.json"
 
+# The app's tests and the scenarios are two results, and each failing scenario is named with its label.
+LABELED='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"app_tests":{"status":"pass","exit_code":0},"scenarios":{"results":[{"name":"refund","status":"pass"},{"name":"checkout","status":"fail","reason":"test.sh exited 1","label":"rystic_issue"},{"name":"payout","status":"fail","label":"flaky"},{"name":"invoice","status":"fail","label":null},{"name":"a|b","status":"fail","label":null},{"name":"tax","status":"blocked"}]}}'
+report_case report-labels rystic-compose-up-state "$LABELED" "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-labels: passes" [ "$rc" = 0 ]
+assert "report-labels: the app's tests passed" grep -qF "The app's tests: passed" "$WORK/summary-report-labels"
+assert "report-labels: the scenarios, counted" grep -qF 'Scenarios: 1 passed, 4 failed, 1 could not run' "$WORK/summary-report-labels"
+assert "report-labels: a Rystic issue in plain words" grep -qF 'checkout: a Rystic issue' "$WORK/summary-report-labels"
+assert "report-labels: flaky" grep -qF 'payout: flaky' "$WORK/summary-report-labels"
+assert "report-labels: null is failed" grep -qF 'invoice: failed' "$WORK/summary-report-labels"
+assert "report-labels: a name stays in its line" grep -qF 'a\|b: failed' "$WORK/summary-report-labels"
+assert "report-labels: a passing scenario is not listed as failing" bash -c '! grep -qF "refund:" "$1"' _ "$WORK/summary-report-labels"
+assert "report-labels: the results keep app_tests" jq -e '.app_tests.status == "pass"' "$RESULTS_OUT"
+APPFAIL='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"app_tests":{"status":"fail","exit_code":2}}'
+report_case report-app-fail rystic-compose-up-state "$APPFAIL" "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-app-fail: the app's tests failed" grep -qF "The app's tests: failed" "$WORK/summary-report-app-fail"
+assert "report-app-fail: no scenarios line without scenarios" bash -c '! grep -q "^Scenarios:" "$1"' _ "$WORK/summary-report-app-fail"
+for bad in '"x"' '[]' '{"results":"x"}'; do
+  report_case report-bad-scenarios rystic-compose-up-state "{\"schema\":1,\"simulators\":[{\"name\":\"pay\"}],\"gateway\":{\"tallied\":true,\"refused_hosts\":[]},\"scenarios\":$bad,\"app_tests\":{\"status\":null}}" "${OK_STEPS[@]}" OUTCOME_RUN=success
+  assert "report-bad-scenarios $bad: the simulator table stays" grep -qF '| pay |' "$WORK/summary-report-bad-scenarios"
+  assert "report-bad-scenarios $bad: an app result with no status is no result" grep -qF "The app's tests: no result" "$WORK/summary-report-bad-scenarios"
+done
+report_case report-no-labels rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"scenarios":{"results":[{"name":"x","status":"fail"}]}}' "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-no-labels: no app's tests line" bash -c '! grep -q "^The app.s tests:" "$1"' _ "$WORK/summary-report-no-labels"
+assert "report-no-labels: an entry without a label is not named" bash -c '! grep -qF "x: " "$1"' _ "$WORK/summary-report-no-labels"
+report_case report-old-cli rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-old-cli: neither line" bash -c '! grep -q "^Scenarios:\|^The app.s tests:" "$1"' _ "$WORK/summary-report-old-cli"
+
 # The file modes have no CLI results: the report still writes the outcome.
 expect_ok report-stack-state "$L" "$STACK"
 SUB='report' STATE_OF=report-stack-state run_case report-stack GITHUB_OUTPUT="$WORK/output-report-stack" "${OK_STEPS[@]}" OUTCOME_RUN=failure
@@ -453,6 +480,64 @@ assert "report-stack: passes" [ "$rc" = 0 ]
 assert "report-stack: outcome failed at run" jq -e '.schema == 1 and .simulators == [] and .gateway.tallied == false and .outcome == "failed" and .failing_step == "run"' \
   "$WORK/state-report-stack-state/results.json"
 assert "report-stack: no summary without GITHUB_STEP_SUMMARY, and no error" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
+
+# GitHub refuses a composite step key outside this list, and actionlint does not read action.yml.
+assert "action.yml: every step uses only keys a composite step takes" bash -c 'k=$(sed -n "/^  steps:/,\$p" "$1/action.yml" | grep -E "^(    - |      )[a-z-]+:" | sed -E "s/^ +(- )?//; s/:.*//"); grep -qx id <<<"$k" && ! grep -vxE "id|if|name|uses|with|run|env|continue-on-error|working-directory|shell" <<<"$k"' _ "$ROOT"
+# --- a pull request's base commit ----------------------------------------------------
+# A git that records its calls, in place of the real one.
+mkdir -p "$WORK/fakegit"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'case "$*" in' \
+  '  *rev-parse*) echo "$PWD"; exit 0 ;;' \
+  '  *cat-file*) [ -z "${FAKE_HAS_COMMIT:-}" ] || exit 0; exit 1 ;;' \
+  '  *fetch*) echo "$PWD $*" >>"$FAKE_OUT/git-fetch"; [ -z "${FAKE_FETCH_EXIT:-}" ] || { echo "fatal: server does not allow request for unadvertised object" >&2; exit "$FAKE_FETCH_EXIT"; } ;;' \
+  'esac' >"$WORK/fakegit/git"
+chmod +x "$WORK/fakegit/git"
+BASE_SHA=0123456789abcdef0123456789abcdef01234567
+mkdir -p "$WORK/gitout"
+base_case() {
+  local name=$1 event=$2
+  shift 2
+  rm -f "$WORK/gitout/git-fetch"
+  SUB=base run_case "$name" PATH="$WORK/fakegit:$PATH" FAKE_OUT="$WORK/gitout" GITHUB_EVENT_PATH="$WORK/event-$name.json" "$@"
+  : "$event"
+}
+for ev in pull_request pull_request_target; do
+  printf '{"pull_request":{"base":{"sha":"%s"}}}' "$BASE_SHA" >"$WORK/event-base-$ev.json"
+  base_case "base-$ev" x GITHUB_EVENT_NAME="$ev"
+  assert "base-$ev: passes" [ "$rc" = 0 ]
+  assert "base-$ev: fetches the base sha, shallow, without tags, in the repository" \
+    grep -qF "fetch --no-tags --depth=1 origin $BASE_SHA" "$WORK/gitout/git-fetch"
+  assert "base-$ev: in the repository" grep -qF "$WORK " "$WORK/gitout/git-fetch"
+done
+base_case base-have-commit x GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event-base-pull_request.json" FAKE_HAS_COMMIT=1
+assert "base-have-commit: passes and fetches nothing, so a full clone stays whole" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$WORK/gitout/git-fetch"
+printf '{"ref":"refs/heads/main"}' >"$WORK/event-base-push.json"
+base_case base-push x GITHUB_EVENT_NAME=push
+assert "base-push: passes" [ "$rc" = 0 ]
+assert "base-push: fetches nothing" [ ! -e "$WORK/gitout/git-fetch" ]
+printf '{"pull_request":' >"$WORK/event-base-malformed.json"
+base_case base-malformed x GITHUB_EVENT_NAME=pull_request
+assert "base-malformed: passes" [ "$rc" = 0 ]
+assert "base-malformed: fetches nothing" [ ! -e "$WORK/gitout/git-fetch" ]
+assert "base-malformed: says why" grep -q '^::\(notice\|warning\)' <<<"$out"
+printf '{"pull_request":{"base":{"sha":"--upload-pack=x"}}}' >"$WORK/event-base-badsha.json"
+base_case base-badsha x GITHUB_EVENT_NAME=pull_request
+assert "base-badsha: passes and fetches nothing" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$WORK/gitout/git-fetch"
+base_case base-no-event x GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH=
+assert "base-no-event: passes and fetches nothing" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$rc" "$WORK/gitout/git-fetch"
+printf '{"pull_request":{"base":{"sha":"%s"}}}' "$BASE_SHA" >"$WORK/event-base-failed.json"
+base_case base-failed x GITHUB_EVENT_NAME=pull_request FAKE_FETCH_EXIT=128
+assert "base-failed: the run continues" [ "$rc" = 0 ]
+assert "base-failed: says so, without failing" grep -q '^::\(notice\|warning\).*base commit' <<<"$out"
+assert "base-failed: no error annotation" bash -c '! grep -q "^::error" <<<"$1"' _ "$out"
+# No git at all: the notice, never a failure.
+mkdir -p "$WORK/brokengit"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' >"$WORK/brokengit/git"
+chmod +x "$WORK/brokengit/git"
+SUB=base run_case base-no-git PATH="$WORK/brokengit:$PATH" GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$WORK/event-base-failed.json" GITHUB_WORKSPACE="$WORK"
+assert "base-no-git: passes" [ "$rc" = 0 ]
+assert "base-no-git: says so" grep -q '^::notice' <<<"$out"
 
 # --- the app's wait ---------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }

@@ -44,10 +44,11 @@ The job fails when the test command fails.
    - A `compose-file` with `docker compose up --wait --build`.
 
    Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
-5. Starts your app with `start` in the background, then waits for `wait-for` to answer.
-6. Runs `run`. Its exit status is the step's.
-7. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
-8. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which posts a check and a pull request comment.
+5. On a pull request, fetches the base commit (`git fetch --no-tags --depth=1 origin <base sha>`), which `actions/checkout`'s default depth leaves out, so `rystic compose scenarios` can tell whether the pull request changes your app. It is best effort: a fetch that fails is a notice in the log and never fails the run, and a push runs no fetch.
+6. Starts your app with `start` in the background, then waits for `wait-for` to answer.
+7. Runs `run`. Its exit status is the step's.
+8. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
+9. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which posts a check and a pull request comment.
 
 ## The credential
 
@@ -141,6 +142,7 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
 
 - `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
+- With `rystic compose scenarios`, `app_tests` holds your app's own test result and `scenarios.results` each scenario's. The job summary then shows two lines, one for the app's tests and one for the scenarios, and names each failing scenario with what the simulator run found: a Rystic issue, flaky or failed.
 - A reader ignores keys it does not know, and refuses another `schema`.
 
 ## A check and a comment from Shipyard

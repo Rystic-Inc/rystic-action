@@ -609,6 +609,38 @@ as_user() {
   exec "${sh[@]}"
 }
 
+# cmd_base: on a pull request, fetches the base commit, which a depth-1
+# checkout lacks, so the CLI can diff against it. Best effort: every failure
+# is a notice, and the run goes on.
+cmd_base() {
+  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) return 0 ;; esac
+  local sha root err
+  sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || sha=''
+  if ! [[ $sha =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo "::notice title=rystic-action::the event file names no base commit, so it was not fetched"
+    return 0
+  fi
+  root=$( (workdir && git rev-parse --show-toplevel) 2>/dev/null) || root=${GITHUB_WORKSPACE:-}
+  if [ -z "$root" ]; then
+    echo "::notice title=rystic-action::no git repository was found, so the base commit was not fetched"
+    return 0
+  fi
+  # A checkout that already holds the commit stays whole: --depth=1 would cut its history.
+  if (cd "$root" && GIT_NO_LAZY_FETCH=1 git cat-file -e "$sha^{commit}") 2>/dev/null; then
+    note "the base commit $sha is already here"
+    return 0
+  fi
+  local limit=()
+  if command -v timeout >/dev/null; then limit=(timeout 120); elif command -v gtimeout >/dev/null; then limit=(gtimeout 120); fi
+  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2' ${limit[@]+"${limit[@]}"} \
+    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch --no-tags --depth=1 origin "$sha" 2>&1); then
+    note "fetched the base commit $sha"
+  else
+    echo "::notice title=rystic-action::the base commit could not be fetched ($(one_line "$err")), so the CLI treats the pull request as changing the app"
+  fi
+  return 0
+}
+
 cmd_start() {
   if [ -n "$(input START)" ]; then
     mkdir -p "$LOGS"
@@ -792,7 +824,17 @@ report_summary() {
     def code: tostring | gsub("[`\r\n]"; "");
     def n: if type == "number" then . else 0 end;
     def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
-    [.simulators[]? | objects] as $s
+    [.scenarios | objects | .results | arrays | .[] | objects] as $r
+    | (if (.app_tests | type) == "object"
+       then "The app'"'"'s tests: \(if .app_tests.status == "pass" then "passed" elif .app_tests.status == "fail" then "failed" else "no result" end)  " else empty end),
+      (if ($r | length) > 0
+       then ([$r[] | select(.status == "pass")] | length) as $p | ([$r[] | select(.status == "fail")] | length) as $f
+         | ([$r[] | select(.status != "pass" and .status != "fail")] | length) as $b
+         | "Scenarios: \($p) passed, \($f) failed\(if $b > 0 then ", \($b) could not run" else "" end)  " else empty end),
+      ($r[] | select(.status == "fail" and has("label"))
+        | "- \(.name // "a scenario" | clean): \(if .label == "rystic_issue" then "a Rystic issue" elif .label == "flaky" then "flaky" else "failed" end)"),
+      (if (.app_tests | type) == "object" or ($r | length) > 0 then "" else empty end),
+      [.simulators[]? | objects] as $s
     | [.gateway.refused_hosts[]? | objects] as $h
     | if .gateway.tallied != true then empty
       else
@@ -925,7 +967,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | disk | install | login | up | start | wait | test | logs | down | report | post) "cmd_$1" ;;
+  check | disk | install | login | up | base | start | wait | test | logs | down | report | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|disk|install|login|up|start|wait|test|logs|down|report|post" ;;
+  *) die "usage: rystic-action.sh check|disk|install|login|up|base|start|wait|test|logs|down|report|post" ;;
 esac

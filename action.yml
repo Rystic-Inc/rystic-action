@@ -121,6 +121,11 @@ runs:
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
+    # Best effort: a pull request's base commit, for the CLI's diff; never fails.
+    - id: base
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
     - id: start
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
