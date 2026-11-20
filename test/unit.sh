@@ -289,7 +289,7 @@ printf '%s\n' '#!/usr/bin/env bash' \
   '  *" logs "*) echo "a service log line" ;;' \
   '  *" ps "*) echo "NAME STATUS" ;;' \
   '  " help --json compose ") [ -z "${FAKE_SUMMARY:-}" ] && a="up|run" || a="up|run | summary [--seconds n] [results file] | wait"; printf "{\"data\":{\"commands\":[{\"name\":\"compose\",\"args\":\"%s\"}]}}" "$a" ;;' \
-  '  " compose summary "*) [ -z "${FAKE_SUMMARY_EXIT:-}" ] || { echo partial; exit "$FAKE_SUMMARY_EXIT"; }; echo "### rendered by the CLI"; echo "pwd=$PWD" ;;' \
+  '  " compose summary "*) [ -z "${FAKE_SUMMARY_EXIT:-}" ] || { echo partial; exit "$FAKE_SUMMARY_EXIT"; }; [ -z "${FAKE_SUMMARY_EMPTY:-}" ] || exit 0; echo "### rendered by the CLI"; echo "pwd=$PWD" ;;' \
   'esac' >"$WORK/fakecompose/rystic"
 chmod +x "$WORK/fakecompose/rystic"
 FC=PATH=$WORK/fakecompose:$PATH
@@ -473,6 +473,12 @@ assert "report-summary-fails: passes" [ "$rc" = 0 ]
 assert "report-summary-fails: warns" grep -qF '::warning title=rystic-action::rystic compose summary exited 2' <<<"$out"
 assert "report-summary-fails: the outcome alone, nothing the CLI half wrote" bash -c 'grep -qF "### ⚓ Shipyard: passed" "$1" && ! grep -qx partial "$1"' _ "$WORK/summary-report-summary-fails"
 
+report_case report-summary-no-cli rystic-compose-up-state "$CLI_RESULTS" OUTCOME_INSTALL=failure OUTCOME_LOGIN=skipped OUTCOME_UP=skipped OUTCOME_START=skipped OUTCOME_RUN=skipped
+assert "report-summary-no-cli: the outcome alone" grep -qF '### ⚓ Shipyard: failed at install' "$WORK/summary-report-summary-no-cli"
+assert "report-summary-no-cli: blames no older CLI" bash -c '! grep -qF "older than" "$1"' _ "$WORK/summary-report-summary-no-cli"
+report_case report-summary-empty rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success "$FC" "$RC_OUT" FAKE_SUMMARY=1 FAKE_SUMMARY_EMPTY=1
+assert "report-summary-empty: warns" grep -qF '::warning title=rystic-action::rystic compose summary printed nothing' <<<"$out"
+assert "report-summary-empty: the outcome alone, blaming no older CLI" bash -c 'grep -qF "### ⚓ Shipyard: passed" "$1" && ! grep -qF "older than" "$1"' _ "$WORK/summary-report-summary-empty"
 # The file modes have no CLI results: the report still writes the outcome.
 expect_ok report-stack-state "$L" "$STACK"
 SUB='report' STATE_OF=report-stack-state run_case report-stack GITHUB_OUTPUT="$WORK/output-report-stack" "${OK_STEPS[@]}" OUTCOME_RUN=failure

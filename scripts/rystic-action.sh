@@ -963,21 +963,29 @@ cmd_report() {
 # results in FILE, as `rystic compose summary` prints it: the text the
 # Shipyard check shows, from the same renderer. A CLI whose help does not
 # name summary is never asked, since it would hand the word to docker
-# compose; then, or when it fails, the summary is the outcome alone.
+# compose. Then, with no CLI, or when it fails, the summary is the outcome.
 report_summary() {
-  local started secs='' md='' status=0
+  local started secs='' md='' status=0 note=''
   started=$(state_get started)
   [[ $started =~ ^[0-9]+$ ]] && secs=$(($(date +%s) - started))
-  if has_summary; then
+  if ! command -v rystic >/dev/null; then
+    status=none
+  elif ! has_summary; then
+    status=old note="This rystic CLI is older than the one that writes the full summary; set rystic-version to latest for it."
+  else
     md=$(rystic compose summary ${secs:+--seconds "$secs"} "$3" 2>/dev/null) || status=$?
-    [ "$status" = 0 ] || echo "::warning title=rystic-action::rystic compose summary exited $status, so the job summary shows the outcome alone" >&2
+    if [ "$status" != 0 ]; then
+      echo "::warning title=rystic-action::rystic compose summary exited $status, so the job summary shows the outcome alone" >&2
+    elif [ -z "$md" ]; then
+      status=empty
+      echo "::warning title=rystic-action::rystic compose summary printed nothing, so the job summary shows the outcome alone" >&2
+    fi
   fi
-  if [ "$status" = 0 ] && [ -n "$md" ]; then
+  if [ "$status" = 0 ]; then
     printf '%s\n' "$md"
   else
     echo "### ⚓ Shipyard: $1${2:+ at $2}"
-    echo
-    [ "$status" != 0 ] || echo "This rystic CLI is older than the one that writes the full summary; set rystic-version to latest for it."
+    [ -z "$note" ] || printf '\n%s\n' "$note"
   fi
   echo
   echo "The full results are results.json in the run's results artifact."

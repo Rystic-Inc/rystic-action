@@ -121,7 +121,7 @@ The action fails when the tests fail, so a later step that reads these needs `if
 
 ## The results
 
-After teardown the action writes `results.json`, uploads it as the artifact `<logs name>-results` (such as `rystic-logs-test-1a2b3c4d-results`), kept 7 days, and adds a summary to the job's page. The summary is what `rystic compose summary` prints for `results.json`, the same text the Shipyard check shows, less the end of the test log, which the job's own log holds. A test's error is shown only when the event says the repository is private. With a `rystic` CLI too old to print it, or when it fails, the summary shows the outcome and the step that failed. The file looks like this:
+After teardown the action writes `results.json`, uploads it as the artifact `<logs name>-results` (such as `rystic-logs-test-1a2b3c4d-results`), kept 7 days, and adds a summary to the job's page. The summary is what `rystic compose summary` prints for `results.json`, the same text the Shipyard check shows, less the end of the test log, which the job's own log holds. A test's error is shown only when the event says the repository is private or internal. With no `rystic` CLI, one too old to print it, or when it fails, the summary shows the outcome and the step that failed. The file looks like this:
 
 ```json
 {
