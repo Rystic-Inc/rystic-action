@@ -971,7 +971,7 @@ report_summary() {
   if ! command -v rystic >/dev/null; then
     status=none
   elif ! help=$(rystic help --json compose 2>/dev/null) || ! jq -e '.data.commands | type == "array"' >/dev/null 2>&1 <<<"$help"; then
-    status=help
+    status=help note="This rystic CLI could not say whether it writes the full summary; rystic-version latest does."
     echo "::warning title=rystic-action::rystic help failed, so the job summary shows the outcome alone" >&2
   elif ! names_summary <<<"$help"; then
     status=old note="This rystic CLI is older than the one that writes the full summary; set rystic-version to latest for it."

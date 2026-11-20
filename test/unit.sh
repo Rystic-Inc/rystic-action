@@ -482,6 +482,7 @@ assert "report-summary-empty: the outcome alone, blaming no older CLI" bash -c '
 report_case report-summary-help-fails rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success "$FC" "$RC_OUT" FAKE_HELP_EXIT=1
 assert "report-summary-help-fails: warns" grep -qF '::warning title=rystic-action::rystic help failed' <<<"$out"
 assert "report-summary-help-fails: blames no older CLI" bash -c 'grep -qF "### ⚓ Shipyard: passed" "$1" && ! grep -qF "older than" "$1"' _ "$WORK/summary-report-summary-help-fails"
+assert "report-summary-help-fails: names the CLI that writes it" grep -qF 'rystic-version latest does' "$WORK/summary-report-summary-help-fails"
 # The file modes have no CLI results: the report still writes the outcome.
 expect_ok report-stack-state "$L" "$STACK"
 SUB='report' STATE_OF=report-stack-state run_case report-stack GITHUB_OUTPUT="$WORK/output-report-stack" "${OK_STEPS[@]}" OUTCOME_RUN=failure
