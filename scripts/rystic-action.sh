@@ -965,12 +965,15 @@ cmd_report() {
 # name summary is never asked, since it would hand the word to docker
 # compose. Then, with no CLI, or when it fails, the summary is the outcome.
 report_summary() {
-  local started secs='' md='' status=0 note=''
+  local started secs='' md='' status=0 note='' help
   started=$(state_get started)
   [[ $started =~ ^[0-9]+$ ]] && secs=$(($(date +%s) - started))
   if ! command -v rystic >/dev/null; then
     status=none
-  elif ! has_summary; then
+  elif ! help=$(rystic help --json compose 2>/dev/null) || ! jq -e '.data.commands | type == "array"' >/dev/null 2>&1 <<<"$help"; then
+    status=help
+    echo "::warning title=rystic-action::rystic help failed, so the job summary shows the outcome alone" >&2
+  elif ! names_summary <<<"$help"; then
     status=old note="This rystic CLI is older than the one that writes the full summary; set rystic-version to latest for it."
   else
     md=$(rystic compose summary ${secs:+--seconds "$secs"} "$3" 2>/dev/null) || status=$?
@@ -991,11 +994,10 @@ report_summary() {
   echo "The full results are results.json in the run's results artifact."
 }
 
-# has_summary: the installed rystic names `compose summary` in its help.
-has_summary() {
-  command -v rystic >/dev/null &&
-    rystic help --json compose 2>/dev/null |
-    jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
+# names_summary: the `rystic help --json compose` on stdin names `compose
+# summary` in compose's args.
+names_summary() {
+  jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
 # cmd_test: runs the run command, with its status. With post-results its
