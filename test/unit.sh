@@ -288,6 +288,8 @@ printf '%s\n' '#!/usr/bin/env bash' \
   '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
   '  *" logs "*) echo "a service log line" ;;' \
   '  *" ps "*) echo "NAME STATUS" ;;' \
+  '  " help --json compose ") [ -z "${FAKE_SUMMARY:-}" ] && a="up|run" || a="up|run | summary [--seconds n] [results file] | wait"; printf "{\"data\":{\"commands\":[{\"name\":\"compose\",\"args\":\"%s\"}]}}" "$a" ;;' \
+  '  " compose summary "*) [ -z "${FAKE_SUMMARY_EXIT:-}" ] || { echo partial; exit "$FAKE_SUMMARY_EXIT"; }; echo "### rendered by the CLI"; echo "pwd=$PWD" ;;' \
   'esac' >"$WORK/fakecompose/rystic"
 chmod +x "$WORK/fakecompose/rystic"
 FC=PATH=$WORK/fakecompose:$PATH
@@ -377,10 +379,6 @@ assert "report-passed: names the results file" grep -qxF "results=$RESULTS_OUT" 
 assert "report-passed: keeps the CLI's results and adds the outcome" \
   jq -e '.schema == 1 and .outcome == "passed" and .failing_step == null and .simulators[0].name == "pay" and .gateway.refused_hosts[0].host == "api.resend.com"' "$RESULTS_OUT"
 assert "report-passed: writes the outcome into .rystic/results.json too" jq -e '.outcome == "passed" and .simulators[0].requests == 12' "$WORK/app/.rystic/results.json"
-assert "report-passed: the summary says it passed" grep -qF 'Rystic: passed' "$WORK/summary-report-passed"
-assert "report-passed: the summary has the simulator's counts" grep -qF '| pay | stripe-twin | 12 | 1 | 2 | 2 |' "$WORK/summary-report-passed"
-assert "report-passed: the summary names the unsupported call" grep -qF 'POST /v1/terminal/readers' "$WORK/summary-report-passed"
-assert "report-passed: the summary says how to add the refused host's simulator" grep -qF 'rystic compose add resend' "$WORK/summary-report-passed"
 
 # The step that failed is the first that did not succeed.
 for c in 'run:failure:failed:run' 'start:failure:failed:start' 'up:failure:failed:up' 'login:failure:failed:login' \
@@ -399,7 +397,7 @@ for c in 'run:failure:failed:run' 'start:failure:failed:start' 'up:failure:faile
   assert "report-$step-$result: outcome $want_outcome" grep -qx "outcome=$want_outcome" "$WORK/output-report-$step-$result"
   assert "report-$step-$result: failing step $want_step" grep -qx "failing-step=$want_step" "$WORK/output-report-$step-$result"
   assert "report-$step-$result: in the results" jq -e --arg o "$want_outcome" --arg s "$want_step" '.outcome == $o and .failing_step == $s' "$RESULTS_OUT"
-  assert "report-$step-$result: in the summary" grep -qF "Rystic: $want_outcome at $want_step" "$WORK/summary-report-$step-$result"
+  assert "report-$step-$result: in the summary" grep -qF "Shipyard: $want_outcome at $want_step" "$WORK/summary-report-$step-$result"
 done
 
 # A results file older than this run's up is an earlier run's: never this run's counts.
@@ -407,7 +405,6 @@ RESULTS_STAMP=200001010000 report_case report-stale rystic-compose-up-state "$CL
 assert "report-stale: passes" [ "$rc" = 0 ]
 assert "report-stale: counts nothing" jq -e '.simulators == [] and .gateway.tallied == false and .outcome == "passed"' "$RESULTS_OUT"
 assert "report-stale: leaves the earlier run's file alone" jq -e 'has("outcome") | not' "$WORK/app/.rystic/results.json"
-assert "report-stale: the summary says no counts were written" grep -qF 'wrote no results for this run' "$WORK/summary-report-stale"
 report_case report-missing rystic-compose-up-state - "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "report-missing: passes" [ "$rc" = 0 ]
 assert "report-missing: counts nothing" jq -e '.simulators == [] and .gateway.tallied == false and .outcome == "failed" and .failing_step == "run"' "$RESULTS_OUT"
@@ -435,47 +432,46 @@ SPARSE='{"schema":1,"simulators":[null,5,{"name":"pay"},{"name":"a|b","product":
 report_case report-sparse rystic-compose-up-state "$SPARSE" "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-sparse: passes" [ "$rc" = 0 ]
 assert "report-sparse: keeps every key it does not know" jq -e '.extra.kept == true and (.gateway.deep | type == "array")' "$RESULTS_OUT"
-assert "report-sparse: a missing count is 0" grep -qF '| pay |  | 0 | 0 | 0 | 0 |' "$WORK/summary-report-sparse"
-assert "report-sparse: a table cell holds no bare |" grep -qF '| a\|b |' "$WORK/summary-report-sparse"
-assert "report-sparse: a route on one line, without backticks" grep -qF 'GET /a\|bc d' "$WORK/summary-report-sparse"
-assert "report-sparse: a product without backticks" grep -qF '| xy |' "$WORK/summary-report-sparse"
-assert "report-sparse: a refused host with no simulator" grep -qF 'h.example' "$WORK/summary-report-sparse"
-assert "report-sparse: a backslash before | cannot end the cell" grep -qF '| p\\\|q |' "$WORK/summary-report-sparse"
-assert "report-sparse: HTML is escaped" grep -qF '| /a&lt;!--b&amp; |' "$WORK/summary-report-sparse"
-assert "report-sparse: a code span holds its text as is, without backticks" grep -qF '`rystic compose add a&bc`' "$WORK/summary-report-sparse"
-assert "report-sparse: two simulators for one host are alternatives" grep -qF '`rystic compose add one` or `rystic compose add two`' "$WORK/summary-report-sparse"
 # The CLI's own file when the gateway kept no count says so, unlike a file mode's.
 report_case report-no-count rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]}}' "${OK_STEPS[@]}" OUTCOME_RUN=success
 assert "report-no-count: passes" [ "$rc" = 0 ]
-assert "report-no-count: says the gateway kept no count" grep -qF 'The gateway kept no count of this run' "$WORK/summary-report-no-count"
 assert "report-no-count: writes the outcome into .rystic/results.json" jq -e '.outcome == "passed" and .gateway.tallied == false' "$WORK/app/.rystic/results.json"
 
 # The app's tests and the scenarios are two results, and each failing scenario is named with its label.
 LABELED='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"app_tests":{"status":"pass","exit_code":0},"scenarios":{"results":[{"name":"refund","status":"pass"},{"name":"checkout","status":"fail","reason":"test.sh exited 1","label":"rystic_issue"},{"name":"payout","status":"fail","label":"flaky"},{"name":"invoice","status":"fail","label":null},{"name":"a|b","status":"fail","label":null},{"name":"tax","status":"blocked"}]}}'
 report_case report-labels rystic-compose-up-state "$LABELED" "${OK_STEPS[@]}" OUTCOME_RUN=failure
 assert "report-labels: passes" [ "$rc" = 0 ]
-assert "report-labels: the app's tests passed" grep -qF "The app's tests: passed" "$WORK/summary-report-labels"
-assert "report-labels: the scenarios, counted" grep -qF 'Scenarios: 1 passed, 4 failed, 1 could not run' "$WORK/summary-report-labels"
-assert "report-labels: a Rystic issue in plain words" grep -qF 'checkout: a Rystic issue' "$WORK/summary-report-labels"
-assert "report-labels: flaky" grep -qF 'payout: flaky' "$WORK/summary-report-labels"
-assert "report-labels: null is failed" grep -qF 'invoice: failed' "$WORK/summary-report-labels"
-assert "report-labels: a name stays in its line" grep -qF 'a\|b: failed' "$WORK/summary-report-labels"
-assert "report-labels: a passing scenario is not listed as failing" bash -c '! grep -qF "refund:" "$1"' _ "$WORK/summary-report-labels"
 assert "report-labels: the results keep app_tests" jq -e '.app_tests.status == "pass"' "$RESULTS_OUT"
 APPFAIL='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"app_tests":{"status":"fail","exit_code":2}}'
 report_case report-app-fail rystic-compose-up-state "$APPFAIL" "${OK_STEPS[@]}" OUTCOME_RUN=failure
-assert "report-app-fail: the app's tests failed" grep -qF "The app's tests: failed" "$WORK/summary-report-app-fail"
-assert "report-app-fail: no scenarios line without scenarios" bash -c '! grep -q "^Scenarios:" "$1"' _ "$WORK/summary-report-app-fail"
 for bad in '"x"' '[]' '{"results":"x"}'; do
   report_case report-bad-scenarios rystic-compose-up-state "{\"schema\":1,\"simulators\":[{\"name\":\"pay\"}],\"gateway\":{\"tallied\":true,\"refused_hosts\":[]},\"scenarios\":$bad,\"app_tests\":{\"status\":null}}" "${OK_STEPS[@]}" OUTCOME_RUN=success
-  assert "report-bad-scenarios $bad: the simulator table stays" grep -qF '| pay |' "$WORK/summary-report-bad-scenarios"
-  assert "report-bad-scenarios $bad: an app result with no status is no result" grep -qF "The app's tests: no result" "$WORK/summary-report-bad-scenarios"
+  assert "report-bad-scenarios $bad: passes, the file kept as is" jq -e --argjson b "$bad" '.scenarios == $b and .outcome == "passed"' "$RESULTS_OUT"
 done
 report_case report-no-labels rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"scenarios":{"results":[{"name":"x","status":"fail"}]}}' "${OK_STEPS[@]}" OUTCOME_RUN=failure
-assert "report-no-labels: no app's tests line" bash -c '! grep -q "^The app.s tests:" "$1"' _ "$WORK/summary-report-no-labels"
-assert "report-no-labels: an entry without a label is not named" bash -c '! grep -qF "x: " "$1"' _ "$WORK/summary-report-no-labels"
 report_case report-old-cli rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
-assert "report-old-cli: neither line" bash -c '! grep -q "^Scenarios:\|^The app.s tests:" "$1"' _ "$WORK/summary-report-old-cli"
+
+# The summary is what the CLI's own `rystic compose summary` prints for the results, which the
+# Shipyard check shows too; a CLI whose help does not name it is never asked.
+rm -f "$WORK/rc/"*
+report_case report-summary rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success "$FC" "$RC_OUT" FAKE_SUMMARY=1
+assert "report-summary: passes" [ "$rc" = 0 ]
+assert "report-summary: holds what the CLI printed" grep -qx '### rendered by the CLI' "$WORK/summary-report-summary"
+assert "report-summary: asks for the results file with the outcome, and the run's length" \
+  grep -qE "^compose summary --seconds [0-9]+ $RESULTS_OUT\$" "$WORK/rc/rystic-args"
+assert "report-summary: no heading of its own" bash -c '! grep -qF "Shipyard: passed" "$1"' _ "$WORK/summary-report-summary"
+assert "report-summary: says where the full results are" grep -qF 'results.json in the run' "$WORK/summary-report-summary"
+rm -f "$WORK/rc/"*
+report_case report-summary-old-cli rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=failure "$FC" "$RC_OUT"
+assert "report-summary-old-cli: passes" [ "$rc" = 0 ]
+assert "report-summary-old-cli: never runs summary" bash -c '! grep -q "summary" "$1"' _ "$WORK/rc/rystic-args"
+assert "report-summary-old-cli: the outcome alone" grep -qF '### ⚓ Shipyard: failed at run' "$WORK/summary-report-summary-old-cli"
+assert "report-summary-old-cli: says the CLI is too old for more" grep -qF 'older than the one that writes' "$WORK/summary-report-summary-old-cli"
+rm -f "$WORK/rc/"*
+report_case report-summary-fails rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success "$FC" "$RC_OUT" FAKE_SUMMARY=1 FAKE_SUMMARY_EXIT=2
+assert "report-summary-fails: passes" [ "$rc" = 0 ]
+assert "report-summary-fails: warns" grep -qF '::warning title=rystic-action::rystic compose summary exited 2' <<<"$out"
+assert "report-summary-fails: the outcome alone, nothing the CLI half wrote" bash -c 'grep -qF "### ⚓ Shipyard: passed" "$1" && ! grep -qx partial "$1"' _ "$WORK/summary-report-summary-fails"
 
 # The file modes have no CLI results: the report still writes the outcome.
 expect_ok report-stack-state "$L" "$STACK"
