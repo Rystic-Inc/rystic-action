@@ -955,60 +955,49 @@ cmd_report() {
   fi
   note "outcome: $outcome${failing:+ at $failing}; results: $out"
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
-  report_summary "$outcome" "$failing" "$mode" "$fresh" <"$out" >>"$GITHUB_STEP_SUMMARY" ||
+  report_summary "$outcome" "$failing" "$out" >>"$GITHUB_STEP_SUMMARY" ||
     echo "::warning title=rystic-action::the job summary could not be written"
 }
 
-# report_summary OUTCOME FAILING MODE FRESH: the job summary's Markdown for the
-# results on stdin. A name or route loses its backticks and line breaks, and
-# escapes \, |, & and <, so it stays in its table cell or line as text; in a
-# code span, which shows its text as is, it only loses backticks and breaks.
+# report_summary OUTCOME FAILING FILE: the job summary's Markdown for the
+# results in FILE, as `rystic compose summary` prints it: the text the
+# Shipyard check shows, from the same renderer. A CLI whose help does not
+# name summary is never asked, since it would hand the word to docker
+# compose. Then, with no CLI, or when it fails, the summary is the outcome.
 report_summary() {
-  local results
-  results=$(cat)
-  echo "### Rystic: $1${2:+ at $2}"
-  echo
-  if [ "$3" = rystic-compose ] && [ -z "$4" ]; then
-    echo "rystic compose wrote no results for this run, so the simulators' counts are left out."
-    echo
-  elif [ "$3" = rystic-compose ] && ! jq -e '.gateway.tallied == true' >/dev/null <<<"$results"; then
-    echo "The gateway kept no count of this run's calls, so the simulators' counts are left out."
-    echo
+  local started secs='' md='' status=0 note='' help
+  started=$(state_get started)
+  [[ $started =~ ^[0-9]+$ ]] && secs=$(($(date +%s) - started))
+  if ! command -v rystic >/dev/null; then
+    status=none
+  elif ! help=$(rystic help --json compose 2>/dev/null) || ! jq -e '.data.commands | type == "array"' >/dev/null 2>&1 <<<"$help"; then
+    status=help note="This rystic CLI could not say whether it writes the full summary; rystic-version latest does."
+    echo "::warning title=rystic-action::rystic help failed, so the job summary shows the outcome alone" >&2
+  elif ! names_summary <<<"$help"; then
+    status=old note="This rystic CLI is older than the one that writes the full summary; set rystic-version to latest for it."
+  else
+    md=$(rystic compose summary ${secs:+--seconds "$secs"} "$3" 2>/dev/null) || status=$?
+    if [ "$status" != 0 ]; then
+      echo "::warning title=rystic-action::rystic compose summary exited $status, so the job summary shows the outcome alone" >&2
+    elif [ -z "$md" ]; then
+      status=empty
+      echo "::warning title=rystic-action::rystic compose summary printed nothing, so the job summary shows the outcome alone" >&2
+    fi
   fi
-  jq -r '
-    def clean: tostring | gsub("[`\r]"; "") | gsub("\n"; " ") | gsub("\\\\"; "\\\\")
-      | gsub("\\|"; "\\|") | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
-    def code: tostring | gsub("[`\r\n]"; "");
-    def n: if type == "number" then . else 0 end;
-    def calls: n as $c | "\($c) call\(if $c == 1 then "" else "s" end)";
-    [.scenarios | objects | .results | arrays | .[] | objects] as $r
-    | (if (.app_tests | type) == "object"
-       then "The app'"'"'s tests: \(if .app_tests.status == "pass" then "passed" elif .app_tests.status == "fail" then "failed" else "no result" end)  " else empty end),
-      (if ($r | length) > 0
-       then ([$r[] | select(.status == "pass")] | length) as $p | ([$r[] | select(.status == "fail")] | length) as $f
-         | ([$r[] | select(.status != "pass" and .status != "fail")] | length) as $b
-         | "Scenarios: \($p) passed, \($f) failed\(if $b > 0 then ", \($b) could not run" else "" end)  " else empty end),
-      ($r[] | select(.status == "fail" and has("label"))
-        | "- \(.name // "a scenario" | clean): \(if .label == "rystic_issue" then "a Rystic issue" elif .label == "flaky" then "flaky" else "failed" end)"),
-      (if (.app_tests | type) == "object" or ($r | length) > 0 then "" else empty end),
-      [.simulators[]? | objects] as $s
-    | [.gateway.refused_hosts[]? | objects] as $h
-    | if .gateway.tallied != true then empty
-      else
-        "| Simulator | Product | Calls | Server errors | No operation matched | Unsupported calls |",
-        "|---|---|---:|---:|---:|---:|",
-        ($s[] | "| \(.name // "" | clean) | \(.product // "" | clean) | \(.requests | n) | \(.errors | n) | \(.unmatched | n) | \([.unsupported[]? | objects | .requests | n] | add // 0) |"),
-        ([$s[] | (.name // "" | clean) as $name | .unsupported[]? | objects
-          | "- \($name): \(.method // "" | clean) \(.route // "" | clean) (\(.requests | calls))"] as $u
-          | if $u == [] then empty else "", "Calls the simulators do not support yet:", "", $u[] end),
-        (if $h == [] then empty else "", "Hosts the gateway refused:", "",
-          ($h[] | "- \(.host // "" | clean) (\(.requests | calls))"
-            + (if (.add | type) == "array" and (.add | length) > 0
-               then ": add its simulator with " + ([.add[] | "`rystic compose add \(code)`"] | join(" or ")) else "" end)) end),
-        (if .gateway.truncated == true then "", "The count reached its limits, so it is incomplete." else empty end)
-      end' <<<"$results"
+  if [ "$status" = 0 ]; then
+    printf '%s\n' "$md"
+  else
+    echo "### ⚓ Shipyard: $1${2:+ at $2}"
+    [ -z "$note" ] || printf '\n%s\n' "$note"
+  fi
   echo
   echo "The full results are results.json in the run's results artifact."
+}
+
+# names_summary: the `rystic help --json compose` on stdin names `compose
+# summary` in compose's args.
+names_summary() {
+  jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
 # cmd_test: runs the run command, with its status. With post-results its

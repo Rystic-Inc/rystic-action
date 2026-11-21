@@ -121,7 +121,7 @@ The action fails when the tests fail, so a later step that reads these needs `if
 
 ## The results
 
-After teardown the action writes `results.json`, uploads it as the artifact `<logs name>-results` (such as `rystic-logs-test-1a2b3c4d-results`), kept 7 days, and adds a summary to the job's page:
+After teardown the action writes `results.json`, uploads it as the artifact `<logs name>-results` (such as `rystic-logs-test-1a2b3c4d-results`), kept 7 days, and adds a summary to the job's page. The summary is what `rystic compose summary` prints for `results.json`, the same text the Shipyard check shows, less the end of the test log, which the job's own log holds. A test's error is shown only when the event says the repository is private or internal. With no `rystic` CLI, one too old to print it, or when it fails, the summary shows the outcome and the step that failed. The file looks like this:
 
 ```json
 {
@@ -145,7 +145,7 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
 
 - `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
-- With `rystic compose scenarios`, `app_tests` holds your app's own test result and `scenarios.results` each scenario's. The job summary then shows two lines, one for the app's tests and one for the scenarios, and names each failing scenario with what the simulator run found: a Rystic issue, flaky or failed.
+- With `rystic compose scenarios`, `app_tests` holds your app's own test result and `scenarios.results` each scenario's. The job summary then shows both results, and names each failing scenario with what the simulator run found: a Rystic issue, flaky or failed.
 - A reader ignores keys it does not know, and refuses another `schema`.
 
 ## Scenarios compared with the base commit
