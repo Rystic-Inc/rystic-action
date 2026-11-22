@@ -43,7 +43,7 @@ The job fails when the test command fails.
    - A `stack-file` with `rystic up`.
    - A `compose-file` with `docker compose up --wait --build`.
 
-   Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names.
+   Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names. On a GitHub-hosted runner, [the build cache](#the-build-cache) keeps the layers your change doesn't touch from one run to the next.
 5. On a pull request, fetches the base commit (`git fetch --no-tags --depth=1 origin <base sha>`), which `actions/checkout`'s default depth leaves out, so `rystic compose scenarios` can tell whether the pull request changes your app. It is best effort: a fetch that fails is a notice in the log and never fails the run, and a push runs no fetch.
    Then, with `rystic compose`, it looks up [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) and writes them to `.rystic/baseline.json` for `rystic compose scenarios` to compare with.
 6. Starts your app with `start` in the background, then waits for `wait-for` to answer.
@@ -104,6 +104,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
 | `free-disk` | no | `true` | On a GitHub-hosted Linux runner, delete what the image preinstalls that a stack doesn't use before the stack builds: the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, keeping any toolchain a setup action put on `PATH` or in the environment, or that `start` or `run` names. That frees about 20–30 GB of the runner's 14 GB free, which a large app's images and the simulators' can fill. The log shows the free disk before and after. Self-hosted runners, custom images and container jobs are left as they are. Set `false` if a later step uses one of the image's own toolchains, such as its .NET, without a setup action. |
 | `post-results` | no | `false` | Send the outcome, the failing step, the end of the test output and the results to the Shipyard GitHub App, which posts a `Shipyard` check and a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
+| `build-cache` | no | `true` | On a GitHub-hosted Linux runner, keep the layers of the images your Compose files build in the repository's GitHub Actions cache, so a later run rebuilds only the layers your change touches. See [the build cache](#the-build-cache). Self-hosted runners, which keep Docker's own cache between jobs, are left as they are. |
 | `github-token` | no | `${{ github.token }}` | The token that finds [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) on a pull request. The job's own token needs `permissions: actions: read`. |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
 
@@ -118,6 +119,16 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `results` | The path of the run's `results.json` on the runner. |
 
 The action fails when the tests fail, so a later step that reads these needs `if: always()`. A later use of the action in the same job replaces `results.json`; copy it first to keep it.
+
+## The build cache
+
+A GitHub-hosted runner starts every job with an empty Docker cache, so without a cache each run builds your app's images from the first layer. With `build-cache` (the default), the action gives each service with a `build:` key a cache in the repository's GitHub Actions cache, one per working directory and service. A run reads the layers an earlier run saved, rebuilds the ones whose inputs changed (your code, a lockfile, a build argument) and saves what it built. Your code is still built and tested on every run; only unchanged layers are reused.
+
+- A pull request reads the cache its base branch saved, as well as its own.
+- It saves every layer of a multi-stage build (`mode=max`), so a run reuses a dependency stage whose output the final image doesn't keep. The repository's GitHub Actions cache holds 10 GB, and GitHub drops the least recently used entries past that.
+- A cache that can't be read or saved is a warning in the log, never a failed build.
+- It needs Docker's containerd image store, which GitHub's hosted Linux images use. On a runner without it, or when `rystic compose` would read your Compose files from `COMPOSE_FILE` in `.env` or a `COMPOSE_ENV_FILES` file, the step says why and builds without the cache. A `COMPOSE_FILE` set in the job's environment works.
+- The action passes the cache's token only to the build, never to your `start` and `run` commands.
 
 ## The results
 

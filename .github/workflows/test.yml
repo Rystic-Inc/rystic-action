@@ -203,3 +203,69 @@ jobs:
           fi
         env:
           OUTCOME: ${{ steps.failing.outcome }}
+
+  # Runs rystic compose with an app that builds, three times in one job. The
+  # second run, after Docker's own cache is emptied, must take the slow layer
+  # from the GitHub Actions cache; the third, after a change to the app's code,
+  # must build the change on top of it. Needs RYSTIC_LICENSE_JSON, like licensed.
+  build-cache:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      HAS_SECRET: ${{ secrets.RYSTIC_LICENSE_JSON != '' }}
+      APP: test/fixture/built
+      IMAGE: rystic-action-fixture-web:ci
+      # The test command checks that the cache's token never reaches it.
+      RUN: '[ -z "${ACTIONS_RUNTIME_TOKEN:-}" ] && [ ! -e "$RUNNER_TEMP/rystic-action/cache-env" ]'
+    steps:
+      - id: gate
+        run: |
+          if [ "$HAS_SECRET" = true ]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=build cache test skipped::RYSTIC_LICENSE_JSON is not set on this repository."
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.gate.outputs.run == 'true'
+        run: echo "first-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$APP/version"
+      - if: steps.gate.outputs.run == 'true'
+        uses: ./
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE_JSON }}
+          working-directory: test/fixture/built
+          run: ${{ env.RUN }}
+          logs-name: rystic-logs-build-cache-first
+      - name: Docker forgets the build
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/first"
+          docker image rm "$IMAGE" && docker builder prune -af
+      - if: steps.gate.outputs.run == 'true'
+        uses: ./
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE_JSON }}
+          working-directory: test/fixture/built
+          run: ${{ env.RUN }}
+          logs-name: rystic-logs-build-cache-unchanged
+      - name: the unchanged run took the slow layer from the cache; then Docker forgets it, and the code changes
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/unchanged"
+          cmp "$RUNNER_TEMP/first" "$RUNNER_TEMP/unchanged" || { echo "::error::the unchanged run built the slow layer again, or another app"; exit 1; }
+          docker image rm "$IMAGE" && docker builder prune -af
+          echo "changed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$APP/version"
+      - if: steps.gate.outputs.run == 'true'
+        uses: ./
+        with:
+          license: ${{ secrets.RYSTIC_LICENSE_JSON }}
+          working-directory: test/fixture/built
+          run: ${{ env.RUN }}
+          logs-name: rystic-logs-build-cache-changed
+      - name: the changed run built the change on the cached slow layer
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/changed"
+          [ "$(head -1 "$RUNNER_TEMP/changed")" = "$(head -1 "$RUNNER_TEMP/first")" ] || { echo "::error::the changed run built the slow layer again"; exit 1; }
+          [ "$(sed -n 2p "$RUNNER_TEMP/changed")" = "changed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] || { echo "::error::the changed run did not build the change"; exit 1; }

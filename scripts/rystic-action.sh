@@ -12,7 +12,8 @@
 #   up        starts the stack: the stack-file's simulators (rystic up), the
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
-#             working directory's rystic.yaml pins (rystic compose --frozen up)
+#             working directory's rystic.yaml pins (rystic compose --frozen up);
+#             on a GitHub-hosted runner, the builds use the Actions cache
 #   baseline  on a pull request with rystic compose, writes .rystic/baseline.json:
 #             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
@@ -57,7 +58,7 @@ EXCHANGE_MAX_WAIT=30
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
 POST_MAX_BYTES=1000000
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK BUILD_CACHE'
 # What GitHub's hosted Linux image preinstalls that no stack uses: the Android
 # SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
 # the toolchains a setup action put on PATH or in the environment.
@@ -68,6 +69,9 @@ FREE_DISK_WAIT=${RYSTIC_FREE_DISK_WAIT:-45}
 FREE_DISK_UP_WAIT=600
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
+# The Actions cache's variables, which GitHub gives a JavaScript step and not a
+# shell one: the action's JavaScript step saves them here for up alone.
+CACHE_ENV_VARS='ACTIONS_RUNTIME_TOKEN ACTIONS_CACHE_URL ACTIONS_RESULTS_URL ACTIONS_CACHE_SERVICE_V2'
 
 die() {
   echo "::error title=rystic-action::$*"
@@ -230,6 +234,10 @@ cmd_check_inputs() {
   case ${INPUT_FREE_DISK:=true} in
     true | false) ;;
     *) die "free-disk must be true or false, not $INPUT_FREE_DISK" ;;
+  esac
+  case ${INPUT_BUILD_CACHE:=true} in
+    true | false) ;;
+    *) die "build-cache must be true or false, not $INPUT_BUILD_CACHE" ;;
   esac
   case ${INPUT_POST_RESULTS:=false} in
     true | false) ;;
@@ -537,13 +545,19 @@ cmd_up() {
   else
     export RYSTIC_LICENSE=$secret
   fi
+  cache_env
   if [ "$(state_get mode)" = rystic-compose ]; then
     cmd_up_rystic_compose "$project" "$timeout"
     return
   fi
   if [ "$(state_get mode)" = compose ]; then
+    local files=(-f "$file")
+    if cache_ready; then
+      cache_file docker compose -p "$project" -f "$file"
+      [ -z "$CACHE_FILE" ] || files+=(-f "$CACHE_FILE")
+    fi
     # --build: a same-tag image left on a persistent runner would test old code.
-    if ! docker compose -p "$project" -f "$file" up -d --wait --build --wait-timeout "$timeout"; then
+    if ! docker compose -p "$project" "${files[@]}" up -d --wait --build --wait-timeout "$timeout"; then
       docker compose -p "$project" -f "$file" ps -a || true
       die "the Compose stack did not build or start, or did not turn healthy within $timeout s: a build's errors are in the output above, and the services' logs in the logs artifact"
     fi
@@ -577,11 +591,114 @@ cmd_up_rystic_compose() {
   local rc=0
   workdir
   export COMPOSE_PROJECT_NAME=$1
+  if cache_ready && compose_files; then
+    cache_file env COMPOSE_FILE="$COMPOSE_FILES" COMPOSE_PATH_SEPARATOR="$COMPOSE_SEP" docker compose
+    [ -z "$CACHE_FILE" ] || export COMPOSE_FILE=$COMPOSE_FILES$COMPOSE_SEP$CACHE_FILE COMPOSE_PATH_SEPARATOR=$COMPOSE_SEP
+  fi
   : >"$STATE/up-started"
   rystic compose --frozen up -d --build --wait-timeout "$2" || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
+}
+
+# cache_env: reads the Actions cache's variables the JavaScript step saved
+# into CACHE_ENV, for up's builds alone, and deletes them, so no later step
+# reads the token.
+cache_env() {
+  local saved=$STATE/cache-env k v
+  CACHE_ENV=()
+  for k in $CACHE_ENV_VARS; do
+    [ -z "${!k:-}" ] || CACHE_ENV+=("$k=${!k}")
+  done
+  [ -f "$saved" ] || return 0
+  while IFS='=' read -r k v; do
+    [[ " $CACHE_ENV_VARS " != *" $k "* || -z $v ]] || CACHE_ENV+=("$k=$v")
+  done <"$saved"
+  rm -f "$saved"
+}
+
+# cache_ready: with build-cache, on a GitHub-hosted runner whose builds can
+# use the Actions cache: it has the cache's token, and Docker's own builder
+# with the containerd image store, which can read and write a build cache.
+# Otherwise says why not.
+cache_ready() {
+  [ "$(input BUILD_CACHE)" = true ] || return 1
+  if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    note "not a GitHub-hosted runner: building without the Actions cache, with what Docker kept from earlier runs"
+    return 1
+  fi
+  if [[ " ${CACHE_ENV[*]+${CACHE_ENV[*]}} " != *" ACTIONS_RUNTIME_TOKEN="* ]]; then
+    note "the step got no GitHub Actions cache token: building without the build cache"
+    return 1
+  fi
+  if ! docker info --format '{{json .DriverStatus}}' 2>/dev/null | grep -q 'io\.containerd\.snapshotter'; then
+    note "Docker on this runner keeps the classic image store, whose builder cannot use a build cache: building without it"
+    return 1
+  fi
+}
+
+# compose_files: sets COMPOSE_FILES and COMPOSE_SEP to the app's Compose files
+# as rystic compose finds them with no -f: COMPOSE_FILE, else the first default
+# name in the working directory or the nearest folder above, with the override
+# file beside it. Fails, saying why, when an env file may name other files.
+compose_files() {
+  COMPOSE_SEP=${COMPOSE_PATH_SEPARATOR:-:} COMPOSE_FILES=${COMPOSE_FILE:-}
+  [ -z "$COMPOSE_FILES" ] || return 0
+  if [ -n "${COMPOSE_ENV_FILES:-}" ]; then
+    note "COMPOSE_ENV_FILES may name other Compose files, which the build cache would replace: building without it"
+    return 1
+  fi
+  if [ -f .env ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*=' .env; then
+    note ".env names COMPOSE_FILE, which the build cache would replace: building without it"
+    return 1
+  fi
+  local d=$PWD n o files
+  while :; do
+    for n in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+      [ -f "$d/$n" ] || continue
+      files=("$d/$n")
+      for o in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
+        if [ -f "$d/$o" ]; then files+=("$d/$o") && break; fi
+      done
+      if [[ ${files[*]} == *"$COMPOSE_SEP"* ]]; then
+        note "the Compose file's path holds $COMPOSE_SEP, which joins COMPOSE_FILE: building without the build cache"
+        return 1
+      fi
+      COMPOSE_FILES=${files[0]}${files[1]:+$COMPOSE_SEP${files[1]}}
+      return 0
+    done
+    [ "$d" != / ] || break
+    d=$(dirname "$d")
+  done
+  note "no Compose file in $PWD or a folder above it: building without the build cache"
+  return 1
+}
+
+# cache_file COMPOSE...: sets CACHE_FILE to a Compose file that gives each
+# service COMPOSE builds a cache in the Actions cache, scoped to the working
+# directory and service, and exports CACHE_ENV for the builds; or sets it
+# empty, saying why, when none builds or its config does not read. A failed
+# cache write is a warning, never a failed build.
+cache_file() {
+  local services key err=$STATE/cache-config.err
+  CACHE_FILE=''
+  if ! services=$("$@" config --format json 2>"$err" | jq -r '.services // {} | to_entries[] | select(.value.build != null) | .key'); then
+    note "docker compose config failed, so the builds go without the build cache: $(one_line "$(cat "$err")")"
+    return 0
+  fi
+  if [ -z "$services" ]; then
+    note "no service builds an image: nothing to cache"
+    return 0
+  fi
+  key=$(dir_key) || key=$(sha12 .) || return 0
+  mkdir -p "$STATE/build-cache"
+  CACHE_FILE=$STATE/build-cache/compose.yaml
+  jq -Rn --arg key "$key" '[inputs | select(. != "") | "scope=rystic-\($key)-\(.)" as $s |
+    {key: ., value: {build: {cache_from: ["type=gha,\($s)"], cache_to: ["type=gha,mode=max,\($s),ignore-error=true"]}}}]
+    | {services: from_entries}' <<<"$services" >"$CACHE_FILE"
+  export "${CACHE_ENV[@]}"
+  note "caching the builds of $(tr '\n' ' ' <<<"$services" | sed 's/ $//') in the GitHub Actions cache"
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
@@ -656,15 +773,28 @@ BASELINE_PREFIX=rystic-baseline-
 # <dir> is the first 12 hex of the SHA-256 of its path in the repository,
 # "." for the root, so any path gives a short name upload-artifact accepts.
 baseline_name() {
-  local dir sum
+  local key
+  key=$(dir_key) || return 1
+  printf '%s%s-%s\n' "$BASELINE_PREFIX" "$1" "$key"
+}
+
+# dir_key: the first 12 hex of the SHA-256 of the working directory's path in
+# the repository, "." for the root. Fails outside a repository.
+dir_key() {
+  local dir
   dir=$( (workdir && git rev-parse --show-prefix) 2>/dev/null) || return 1
   dir=${dir%/}
-  dir=${dir:-.}
-  if command -v sha256sum >/dev/null; then sum=$(printf '%s' "$dir" | sha256sum)
-  elif command -v shasum >/dev/null; then sum=$(printf '%s' "$dir" | shasum -a 256)
+  sha12 "${dir:-.}"
+}
+
+# sha12 TEXT: the first 12 hex of the SHA-256 of TEXT.
+sha12() {
+  local sum
+  if command -v sha256sum >/dev/null; then sum=$(printf '%s' "$1" | sha256sum)
+  elif command -v shasum >/dev/null; then sum=$(printf '%s' "$1" | shasum -a 256)
   else return 1; fi
   [[ $sum =~ ^[0-9a-f]{64} ]] || return 1
-  printf '%s%s-%s\n' "$BASELINE_PREFIX" "$1" "${sum:0:12}"
+  printf '%s\n' "${sum:0:12}"
 }
 
 # baseline_missing CAUSE REASON: writes .rystic/baseline.json saying why there
@@ -913,6 +1043,7 @@ cmd_down() {
   fi
   if command -v docker >/dev/null && [ -d "$DOCKER_CONFIG" ]; then docker logout "$REGISTRY" >/dev/null 2>&1 || true; fi
   rm -rf "$DOCKER_CONFIG"
+  rm -f "$STATE/cache-env"
   [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
 }
 
