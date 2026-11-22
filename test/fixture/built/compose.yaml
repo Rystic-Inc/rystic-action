@@ -1,6 +1,4 @@
-# The build cache test's app, which builds; its image keeps its tag past the
-# action's teardown, so the test can read what each run built.
+# The build cache test's app, which builds.
 services:
   web:
     build: .
-    image: rystic-action-fixture-web:ci

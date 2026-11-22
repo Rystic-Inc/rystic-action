@@ -214,9 +214,12 @@ jobs:
     env:
       HAS_SECRET: ${{ secrets.RYSTIC_LICENSE_JSON != '' }}
       APP: test/fixture/built
-      IMAGE: rystic-action-fixture-web:ci
-      # The test command checks that the cache's token never reaches it.
-      RUN: '[ -z "${ACTIONS_RUNTIME_TOKEN:-}" ] && [ ! -e "$RUNNER_TEMP/rystic-action/cache-env" ]'
+      # The test command checks that the cache's token never reaches it, then
+      # saves when the app's slow layer was built and the app's version.
+      RUN: |
+        [ -z "${ACTIONS_RUNTIME_TOKEN:-}" ] && [ ! -e "$RUNNER_TEMP/rystic-action/cache-env" ]
+        web=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter label=com.docker.compose.service=web)
+        docker exec "$web" cat /built-at /srv/version | tee "$RUNNER_TEMP/built"
     steps:
       - id: gate
         run: |
@@ -239,9 +242,7 @@ jobs:
           logs-name: rystic-logs-build-cache-first
       - name: Docker forgets the build
         if: steps.gate.outputs.run == 'true'
-        run: |
-          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/first"
-          docker image rm "$IMAGE" && docker builder prune -af
+        run: mv "$RUNNER_TEMP/built" "$RUNNER_TEMP/first" && docker builder prune -af
       - if: steps.gate.outputs.run == 'true'
         uses: ./
         with:
@@ -252,9 +253,8 @@ jobs:
       - name: the unchanged run took the slow layer from the cache; then Docker forgets it, and the code changes
         if: steps.gate.outputs.run == 'true'
         run: |
-          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/unchanged"
-          cmp "$RUNNER_TEMP/first" "$RUNNER_TEMP/unchanged" || { echo "::error::the unchanged run built the slow layer again, or another app"; exit 1; }
-          docker image rm "$IMAGE" && docker builder prune -af
+          cmp "$RUNNER_TEMP/first" "$RUNNER_TEMP/built" || { echo "::error::the unchanged run built the slow layer again, or another app"; exit 1; }
+          rm "$RUNNER_TEMP/built" && docker builder prune -af
           echo "changed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >"$APP/version"
       - if: steps.gate.outputs.run == 'true'
         uses: ./
@@ -266,6 +266,5 @@ jobs:
       - name: the changed run built the change on the cached slow layer
         if: steps.gate.outputs.run == 'true'
         run: |
-          docker run --rm "$IMAGE" cat /built-at /srv/version | tee "$RUNNER_TEMP/changed"
-          [ "$(head -1 "$RUNNER_TEMP/changed")" = "$(head -1 "$RUNNER_TEMP/first")" ] || { echo "::error::the changed run built the slow layer again"; exit 1; }
-          [ "$(sed -n 2p "$RUNNER_TEMP/changed")" = "changed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] || { echo "::error::the changed run did not build the change"; exit 1; }
+          [ "$(head -1 "$RUNNER_TEMP/built")" = "$(head -1 "$RUNNER_TEMP/first")" ] || { echo "::error::the changed run built the slow layer again"; exit 1; }
+          [ "$(sed -n 2p "$RUNNER_TEMP/built")" = "changed-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] || { echo "::error::the changed run did not build the change"; exit 1; }
