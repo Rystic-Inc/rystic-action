@@ -717,11 +717,12 @@ compose_files() {
   return 1
 }
 
-# single_copy: RYSTIC_COPIES starts one copy of the stack. Each copy builds
-# its own tree, which a cache file naming the first copy's contexts would not.
+# single_copy: RYSTIC_COPIES starts one copy of the stack. rystic compose
+# refuses a further copy whose Compose files name a folder of the first one's,
+# as the cache file's build contexts do.
 single_copy() {
   [ "${RYSTIC_COPIES:-1}" != 1 ] || return 0
-  note "RYSTIC_COPIES starts copies of the stack, which build their own trees: building without the build cache"
+  note "RYSTIC_COPIES starts copies of the stack, which refuse the build cache's file, as it names the first copy's folders: building without it"
   return 1
 }
 

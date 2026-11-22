@@ -497,6 +497,9 @@ assert "cache-compose: reads the services from the compose-file alone" grep -qF 
 assert "cache-compose: up gets the cache's file after the compose-file's, and the token" \
   grep -qE "^compose -p rystic-7-test-1 -f $WORK/cfile/stack.yaml -f $WORK/state-cache-compose/build-cache/compose.yaml up .*--build.* token=cache-token-value=$" "$WORK/cc/docker-args"
 assert "cache-compose: deletes the build records up made" grep -q '^buildx history rm compose-up ' "$WORK/cc/docker-args"
+# A compose-file starts no copies, so RYSTIC_COPIES leaves its cache on.
+CRED=$L cache_up cache-compose-copies cache-compose-state RYSTIC_COPIES=2
+assert "cache-compose-copies: caches" grep -qE " -f $WORK/state-cache-compose-copies/build-cache/compose.yaml up " "$WORK/cc/docker-args"
 rm -f "$WORK/cc/docker-args"
 STATE_OF=cache-compose SUB=down run_case cache-compose-down PATH="$WORK/fakecache:$PATH" FAKE_OUT="$WORK/cc"
 assert "cache-compose-down: down reads the compose-file alone" grep -qE "^compose -p rystic-7-test-1 -f $WORK/cfile/stack.yaml down " "$WORK/cc/docker-args"
