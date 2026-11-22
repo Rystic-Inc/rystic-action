@@ -214,10 +214,13 @@ jobs:
     env:
       HAS_SECRET: ${{ secrets.RYSTIC_LICENSE_JSON != '' }}
       APP: test/fixture/built
-      # The test command checks that the cache's token never reaches it, then
-      # saves when the app's slow layer was built and the app's version.
+      # The test command checks that the cache's token never reaches it, in its
+      # environment, a file or a build record, then saves when the app's slow
+      # layer was built and the app's version.
       RUN: |
         [ -z "${ACTIONS_RUNTIME_TOKEN:-}" ] && [ ! -e "$RUNNER_TEMP/rystic-action/cache-env" ]
+        for r in $(docker buildx history ls --format '{{.Ref}}'); do docker buildx history inspect "${r##*/}" --format json; done >"$RUNNER_TEMP/records.json"
+        if grep -q '"token"' "$RUNNER_TEMP/records.json"; then echo "::error::a build record holds the cache's token"; exit 1; fi
         web=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter label=com.docker.compose.service=web)
         docker exec "$web" cat /built-at /srv/version | tee "$RUNNER_TEMP/built"
     steps:

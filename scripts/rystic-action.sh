@@ -551,13 +551,15 @@ cmd_up() {
     return
   fi
   if [ "$(state_get mode)" = compose ]; then
-    local files=(-f "$file")
+    local files=(-f "$file") before='' rc=0
     if cache_ready; then
       cache_file docker compose -p "$project" -f "$file"
-      [ -z "$CACHE_FILE" ] || files+=(-f "$CACHE_FILE")
+      [ -z "$CACHE_FILE" ] || { files+=(-f "$CACHE_FILE") && before=$(build_records); }
     fi
     # --build: a same-tag image left on a persistent runner would test old code.
-    if ! docker compose -p "$project" "${files[@]}" up -d --wait --build --wait-timeout "$timeout"; then
+    docker compose -p "$project" "${files[@]}" up -d --wait --build --wait-timeout "$timeout" || rc=$?
+    forget_builds "$before"
+    if [ "$rc" != 0 ]; then
       docker compose -p "$project" -f "$file" ps -a || true
       die "the Compose stack did not build or start, or did not turn healthy within $timeout s: a build's errors are in the output above, and the services' logs in the logs artifact"
     fi
@@ -588,15 +590,19 @@ cmd_up() {
 # the simulators rystic.yaml pins, which --frozen keeps as committed. The
 # marker dates the start, so report never takes an earlier run's results.
 cmd_up_rystic_compose() {
-  local rc=0
+  local rc=0 before=''
   workdir
   export COMPOSE_PROJECT_NAME=$1
   if cache_ready && compose_files; then
     cache_file env COMPOSE_FILE="$COMPOSE_FILES" COMPOSE_PATH_SEPARATOR="$COMPOSE_SEP" docker compose
-    [ -z "$CACHE_FILE" ] || export COMPOSE_FILE=$COMPOSE_FILES$COMPOSE_SEP$CACHE_FILE COMPOSE_PATH_SEPARATOR=$COMPOSE_SEP
+    if [ -n "$CACHE_FILE" ]; then
+      export COMPOSE_FILE=$COMPOSE_FILES$COMPOSE_SEP$CACHE_FILE COMPOSE_PATH_SEPARATOR=$COMPOSE_SEP
+      before=$(build_records)
+    fi
   fi
   : >"$STATE/up-started"
   rystic compose --frozen up -d --build --wait-timeout "$2" || rc=$?
+  forget_builds "$before"
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
@@ -606,22 +612,23 @@ cmd_up_rystic_compose() {
 # into CACHE_ENV, for up's builds alone, and deletes them, so no later step
 # reads the token.
 cache_env() {
-  local saved=$STATE/cache-env k v
+  local saved=$STATE/cache-env k line
   CACHE_ENV=()
   for k in $CACHE_ENV_VARS; do
     [ -z "${!k:-}" ] || CACHE_ENV+=("$k=${!k}")
   done
   [ -f "$saved" ] || return 0
-  while IFS='=' read -r k v; do
-    [[ " $CACHE_ENV_VARS " != *" $k "* || -z $v ]] || CACHE_ENV+=("$k=$v")
+  while IFS= read -r line; do
+    k=${line%%=*}
+    [[ " $CACHE_ENV_VARS " != *" $k "* || $line != "$k="?* ]] || CACHE_ENV+=("$line")
   done <"$saved"
   rm -f "$saved"
 }
 
 # cache_ready: with build-cache, on a GitHub-hosted runner whose builds can
-# use the Actions cache: it has the cache's token, and Docker's own builder
-# with the containerd image store, which can read and write a build cache.
-# Otherwise says why not.
+# use the Actions cache: it has the cache's token, Docker's own builder with
+# the containerd image store, which can read and write a build cache, and
+# build records it can delete (forget_builds). Otherwise says why not.
 cache_ready() {
   [ "$(input BUILD_CACHE)" = true ] || return 1
   if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
@@ -636,6 +643,26 @@ cache_ready() {
     note "Docker on this runner keeps the classic image store, whose builder cannot use a build cache: building without it"
     return 1
   fi
+  if ! build_records >/dev/null; then
+    note "Docker on this runner cannot delete its build records, which would keep the cache's token: building without the build cache"
+    return 1
+  fi
+}
+
+# build_records: the refs of Docker's build records, one a line.
+build_records() { docker buildx history ls --format '{{.Ref}}' 2>/dev/null; }
+
+# forget_builds BEFORE: with a build cache, deletes the build records made
+# since BEFORE (build_records) was listed. BuildKit keeps a build's cache
+# settings in its record, the token among them, for any later step to read.
+forget_builds() {
+  local ref
+  [ -n "${CACHE_FILE:-}" ] || return 0
+  build_records | while IFS= read -r ref; do
+    if [ -z "$ref" ] || grep -qxF -- "$ref" <<<"$1"; then continue; fi
+    docker buildx history rm "${ref##*/}" >/dev/null 2>&1 ||
+      echo "::warning title=rystic-action::Docker kept the build record $ref, which holds the GitHub Actions cache's token until the job ends"
+  done
 }
 
 # compose_files: sets COMPOSE_FILES and COMPOSE_SEP to the app's Compose files
@@ -649,7 +676,7 @@ compose_files() {
     note "COMPOSE_ENV_FILES may name other Compose files, which the build cache would replace: building without it"
     return 1
   fi
-  if [ -f .env ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*=' .env; then
+  if [ -f .env ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*[=:]' .env; then
     note ".env names COMPOSE_FILE, which the build cache would replace: building without it"
     return 1
   fi
@@ -677,28 +704,31 @@ compose_files() {
 
 # cache_file COMPOSE...: sets CACHE_FILE to a Compose file that gives each
 # service COMPOSE builds a cache in the Actions cache, scoped to the working
-# directory and service, and exports CACHE_ENV for the builds; or sets it
-# empty, saying why, when none builds or its config does not read. A failed
-# cache write is a warning, never a failed build.
+# directory, the runner's architecture and the service, and exports CACHE_ENV
+# for the builds; or sets it empty, saying why, when none builds or its config
+# does not read. Each keeps its own context, so the file names no other folder.
+# A failed cache write is a warning, never a failed build.
 cache_file() {
-  local services key err=$STATE/cache-config.err
+  local builds key arch err=$STATE/cache-config.err
   CACHE_FILE=''
-  if ! services=$("$@" config --format json 2>"$err" | jq -r '.services // {} | to_entries[] | select(.value.build != null) | .key'); then
+  if ! builds=$("$@" config --format json 2>"$err" |
+    jq -c '[.services // {} | to_entries[] | select(.value.build != null) | {name: .key, context: .value.build.context}]'); then
     note "docker compose config failed, so the builds go without the build cache: $(one_line "$(cat "$err")")"
     return 0
   fi
-  if [ -z "$services" ]; then
+  if [ "$builds" = '[]' ]; then
     note "no service builds an image: nothing to cache"
     return 0
   fi
   key=$(dir_key) || key=$(sha12 .) || return 0
+  arch=$(tr '[:upper:]' '[:lower:]' <<<"${RUNNER_ARCH:-X64}")
   mkdir -p "$STATE/build-cache"
   CACHE_FILE=$STATE/build-cache/compose.yaml
-  jq -Rn --arg key "$key" '[inputs | select(. != "") | "scope=rystic-\($key)-\(.)" as $s |
-    {key: ., value: {build: {cache_from: ["type=gha,\($s)"], cache_to: ["type=gha,mode=max,\($s),ignore-error=true"]}}}]
-    | {services: from_entries}' <<<"$services" >"$CACHE_FILE"
+  jq --arg scope "rystic-$key-$arch-" '{services: (map("scope=\($scope)\(.name)" as $s | {key: .name, value: {build: (
+    (if .context then {context} else {} end) + {cache_from: ["type=gha,\($s)"], cache_to: ["type=gha,mode=max,\($s),ignore-error=true"]})}})
+    | from_entries)}' <<<"$builds" >"$CACHE_FILE"
   export "${CACHE_ENV[@]}"
-  note "caching the builds of $(tr '\n' ' ' <<<"$services" | sed 's/ $//') in the GitHub Actions cache"
+  note "caching the builds of $(jq -r '[.[].name] | join(" ")' <<<"$builds") in the GitHub Actions cache"
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
