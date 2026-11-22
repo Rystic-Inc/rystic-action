@@ -353,6 +353,157 @@ SUB='down' STATE_OF=rystic-compose-refused-state run_case rystic-compose-refused
 assert "rystic-compose-refused-down: passes" [ "$rc" = 0 ]
 assert "rystic-compose-refused-down: runs no rystic compose down with no overlay" [ ! -e "$WORK/rc/rystic-args" ]
 
+# --- the build cache: on a GitHub-hosted runner, the app's builds keep their layers --
+# A docker and a rystic that record what they are given; docker answers info and
+# compose config as $FAKE_DRIVER_STATUS and $FAKE_CONFIG say.
+mkdir -p "$WORK/fakecache" "$WORK/cc"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "$* COMPOSE_FILE=${COMPOSE_FILE-unset} token=${ACTIONS_RUNTIME_TOKEN-unset}" >>"$FAKE_OUT/docker-args"' \
+  'case $1 in' \
+  '  info) printf "%s\n" "${FAKE_DRIVER_STATUS-[[\"driver-type\",\"io.containerd.snapshotter.v1\"]]}" ;;' \
+  '  buildx) [ -z "${FAKE_NO_HISTORY:-}" ] || exit 1; [ "$3" != ls ] || { [ -z "${FAKE_HISTORY_GONE:-}" ] || ! grep -q built-by- "$FAKE_OUT/history" || exit 1; cat "$FAKE_OUT/history" 2>/dev/null; }; [ "$3" != rm ] || [ -z "${FAKE_RM_FAIL:-}" ] || exit 1 ;;' \
+  '  compose) case " $* " in *" config "*) [ -z "${FAKE_CONFIG_FAIL:-}" ] || { echo "required variable X is missing a value" >&2; exit 1; }; printf "%s" "${FAKE_CONFIG:-$(cat "$FAKE_OUT/../cc-config.json")}" ;; *" up "*) echo default/default/compose-up >>"$FAKE_OUT/history" ;; esac ;;' \
+  'esac' 'exit 0' >"$WORK/fakecache/docker"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "COMPOSE_FILE=${COMPOSE_FILE-unset} sep=${COMPOSE_PATH_SEPARATOR-unset} token=${ACTIONS_RUNTIME_TOKEN-unset} v2=${ACTIONS_CACHE_SERVICE_V2-unset}" >>"$FAKE_OUT/rystic-env"' \
+  'case " $* " in *" up "*) mkdir -p .rystic && : >.rystic/docker-compose.yaml; echo default/default/built-by-up >>"$FAKE_OUT/history"; exit "${FAKE_UP_EXIT:-0}" ;; esac' >"$WORK/fakecache/rystic"
+chmod +x "$WORK/fakecache/docker" "$WORK/fakecache/rystic"
+CAPP=$WORK/capp
+jq -n --arg app "$CAPP" '{services: {web: {build: {context: "\($app)/web"}}, api: {build: {context: $app}}, lib: {build: {context: "\($app)-lib/src"}},
+  db: {image: "postgres:16"}, worker: {build: {context: "https://github.com/o/r.git#main"}}}}' >"$WORK/cc-config.json"
+mkdir -p "$CAPP" && touch "$CAPP/rystic.yaml" "$CAPP/compose.yaml" "$CAPP/docker-compose.yml"
+expect_fail build-cache-not-boolean 'build-cache must be true or false' "$T" INPUT_WORKING_DIRECTORY="$CAPP" INPUT_BUILD_CACHE=yes
+expect_ok cache-state "$T" INPUT_WORKING_DIRECTORY="$CAPP" GITHUB_RUN_ID=7 GITHUB_JOB=test GITHUB_RUN_ATTEMPT=1
+expect_ok cache-off-state "$T" INPUT_WORKING_DIRECTORY="$CAPP" INPUT_BUILD_CACHE=false
+# cache_up NAME FROM VAR=VALUE...: runs up in a copy of the state FROM, with the
+# Actions cache's variables saved as the action's JavaScript step leaves them,
+# on a GitHub-hosted runner (unless VAR=VALUE says otherwise), with the token
+# credential, or $CRED.
+cache_up() {
+  local name=$1 from=$2
+  shift 2
+  rm -rf "$WORK/state-$name" "$WORK/cc" && cp -R "$WORK/state-$from" "$WORK/state-$name" && mkdir -p "$WORK/cc"
+  echo default/default/earlier-build >"$WORK/cc/history"
+  printf '%s\n' ACTIONS_RUNTIME_TOKEN=cache-token-value= ACTIONS_CACHE_URL=https://cache.example/ \
+    ACTIONS_RESULTS_URL=https://results.example/ ACTIONS_CACHE_SERVICE_V2=True 'ACTIONS_OTHER=never-read' >"$WORK/state-$name/cache-env"
+  STATE_OF=$name SUB=up run_case "$name" "${CRED:-$T}" RUNNER_ENVIRONMENT=github-hosted RUNNER_ARCH=X64 PATH="$WORK/fakecache:$PATH" FAKE_OUT="$WORK/cc" "$@"
+}
+OVERRIDE=$WORK/state-cache-up/build-cache/compose.yaml
+KEY=$(printf . | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
+cache_up cache-up cache-state
+assert "cache-up: passes" [ "$rc" = 0 ]
+assert "cache-up: rystic compose gets the app's file, then the cache's" \
+  grep -qxF "COMPOSE_FILE=$CAPP/compose.yaml:$OVERRIDE sep=: token=cache-token-value= v2=True" "$WORK/cc/rystic-env"
+assert "cache-up: the services that build are read from the app's file alone" \
+  grep -qxF "compose config --format json COMPOSE_FILE=$CAPP/compose.yaml token=unset" "$WORK/cc/docker-args"
+assert "cache-up: each service that builds reads and writes its own scope, and a failed write fails no build" jq -e --arg k "$KEY" '
+  .services.web.build | del(.context) == {cache_from: ["type=gha,scope=rystic-\($k)-x64-web"], cache_to: ["type=gha,mode=max,scope=rystic-\($k)-x64-web,ignore-error=true"]}' "$OVERRIDE"
+assert "cache-up: only the services that build" jq -e '.services | keys == ["api", "lib", "web", "worker"]' "$OVERRIDE"
+# Each keeps its own context, so rystic compose reads no other folder from the file.
+assert "cache-up: keeps each context" jq -e --arg app "$CAPP" '[.services[].build.context] == ["\($app)/web", $app, "\($app)-lib/src", "https://github.com/o/r.git#main"]' "$OVERRIDE"
+# BuildKit keeps a build's cache settings, the token among them, in its record: up deletes the records it made.
+assert "cache-up: deletes the build records up made" grep -q '^buildx history rm built-by-up ' "$WORK/cc/docker-args"
+assert "cache-up: keeps the ones made before it" bash -c '! grep -q "history rm earlier-build" "$1"' _ "$WORK/cc/docker-args"
+assert "cache-up: says what it caches" grep -qF 'caching the builds of web api lib worker in the GitHub Actions cache' <<<"$out"
+assert "cache-up: the saved token is gone once up read it" [ ! -e "$WORK/state-cache-up/cache-env" ]
+never_echoes cache-up cache-token-value
+cache_up cache-arm cache-state RUNNER_ARCH=ARM64
+assert "cache-arm: an Arm runner's builds keep a scope of their own" jq -e --arg k "$KEY" '.services.web.build.cache_from == ["type=gha,scope=rystic-\($k)-arm64-web"]' "$WORK/state-cache-arm/build-cache/compose.yaml"
+cache_up cache-up-fails cache-state FAKE_UP_EXIT=1
+assert "cache-up-fails: fails" [ "$rc" != 0 ]
+assert "cache-up-fails: still deletes the build records up made" grep -q '^buildx history rm built-by-up ' "$WORK/cc/docker-args"
+cache_up cache-no-history cache-state FAKE_NO_HISTORY=1
+assert "cache-no-history: passes" [ "$rc" = 0 ]
+assert "cache-no-history: no cache where the build records cannot be deleted" grep -q '^COMPOSE_FILE=unset .* token=unset ' "$WORK/cc/rystic-env"
+assert "cache-no-history: says why" grep -qF 'cannot delete its build records' <<<"$out"
+# Copies of the stack each build their own tree: no cache.
+cache_up cache-copies cache-state RYSTIC_COPIES=2
+assert "cache-copies: no cache" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+assert "cache-copies: says why" grep -qF 'RYSTIC_COPIES starts copies of the stack' <<<"$out"
+cache_up cache-one-copy cache-state RYSTIC_COPIES=1
+assert "cache-one-copy: caches" grep -q "^COMPOSE_FILE=$CAPP/compose.yaml:" "$WORK/cc/rystic-env"
+# A record that cannot be listed or deleted is a warning, never a failed up.
+cache_up cache-history-gone cache-state FAKE_HISTORY_GONE=1
+assert "cache-history-gone: passes" [ "$rc" = 0 ]
+assert "cache-history-gone: warns" grep -qF "could not list the build records" <<<"$out"
+cache_up cache-history-gone-up-fails cache-state FAKE_HISTORY_GONE=1 FAKE_UP_EXIT=1
+assert "cache-history-gone-up-fails: still says up failed" grep -qF 'rystic compose up exited 1' <<<"$out"
+cache_up cache-rm-fails cache-state FAKE_RM_FAIL=1
+assert "cache-rm-fails: passes" [ "$rc" = 0 ]
+assert "cache-rm-fails: warns" grep -qF 'Docker kept the build record default/default/built-by-up' <<<"$out"
+# A CACHE_FILE from the job's environment is never taken for the action's own.
+cache_up cache-env-file-var cache-off-state CACHE_FILE=/x FAKE_NO_HISTORY=1
+assert "cache-env-file-var: passes" [ "$rc" = 0 ]
+assert "cache-env-file-var: deletes no record" bash -c '! grep -q "history" "$1"' _ "$WORK/cc/docker-args"
+# The scope is the working directory's, so two apps of one repository never share one.
+git init -q "$WORK/crepo" && mkdir -p "$WORK/crepo/apps/api" && touch "$WORK/crepo/apps/api/rystic.yaml" "$WORK/crepo/apps/api/compose.yaml"
+expect_ok cache-repo-state "$T" INPUT_WORKING_DIRECTORY="$WORK/crepo/apps/api"
+cache_up cache-repo cache-repo-state
+SUBKEY=$(printf apps/api | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
+assert "cache-repo: scoped by the path in the repository" jq -e --arg k "$SUBKEY" '.services.web.build.cache_from == ["type=gha,scope=rystic-\($k)-x64-web"]' "$WORK/state-cache-repo/build-cache/compose.yaml"
+# The files rystic compose finds: COMPOSE_FILE as set, with its separator ...
+cache_up cache-compose-file cache-state COMPOSE_FILE=a.yaml:b.yaml
+assert "cache-compose-file: the cache's file follows the ones COMPOSE_FILE names" \
+  grep -qF "COMPOSE_FILE=a.yaml:b.yaml:$WORK/state-cache-compose-file/build-cache/compose.yaml sep=: " "$WORK/cc/rystic-env"
+cache_up cache-compose-file-sep cache-state 'COMPOSE_FILE=a.yaml;b.yaml' 'COMPOSE_PATH_SEPARATOR=;'
+assert "cache-compose-file-sep: joined with COMPOSE_PATH_SEPARATOR" \
+  grep -qF "COMPOSE_FILE=a.yaml;b.yaml;$WORK/state-cache-compose-file-sep/build-cache/compose.yaml sep=; " "$WORK/cc/rystic-env"
+# ... else the first default name in the nearest folder that has one, with its override file.
+mkdir -p "$WORK/ctree/app" && touch "$WORK/ctree/app/rystic.yaml" "$WORK/ctree/docker-compose.yml" "$WORK/ctree/docker-compose.override.yml"
+expect_ok cache-parent-state "$T" INPUT_WORKING_DIRECTORY="$WORK/ctree/app"
+cache_up cache-parent cache-parent-state
+assert "cache-parent: the folder above's file and its override file" \
+  grep -qF "COMPOSE_FILE=$WORK/ctree/docker-compose.yml:$WORK/ctree/docker-compose.override.yml:$WORK/state-cache-parent/build-cache/compose.yaml " "$WORK/cc/rystic-env"
+# An env file may name other files, which COMPOSE_FILE set here would replace: no cache.
+printf '# the files\n export COMPOSE_FILE=compose.yaml:compose.ci.yaml\n' >"$CAPP/.env"
+cache_up cache-dotenv cache-state
+assert "cache-dotenv: passes" [ "$rc" = 0 ]
+assert "cache-dotenv: rystic compose finds its files itself" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+assert "cache-dotenv: says why" grep -qF '.env names COMPOSE_FILE' <<<"$out"
+printf 'COMPOSE_FILE: compose.yaml:compose.ci.yaml\n' >"$CAPP/.env"
+cache_up cache-dotenv-colon cache-state
+assert "cache-dotenv-colon: a key: value line counts too" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+rm "$CAPP/.env"
+cache_up cache-env-files cache-state COMPOSE_ENV_FILES=ci.env
+assert "cache-env-files: rystic compose finds its files itself" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+# Where it cannot cache, up builds as before, and the saved token is gone all the same.
+cache_up cache-self-hosted cache-state RUNNER_ENVIRONMENT=self-hosted
+assert "cache-self-hosted: passes" [ "$rc" = 0 ]
+assert "cache-self-hosted: no cache" grep -q '^COMPOSE_FILE=unset .* token=unset ' "$WORK/cc/rystic-env"
+assert "cache-self-hosted: says why" grep -qF 'not a GitHub-hosted runner' <<<"$out"
+assert "cache-self-hosted: the saved token is gone" [ ! -e "$WORK/state-cache-self-hosted/cache-env" ]
+cache_up cache-no-token cache-state && rm -f "$WORK/state-cache-no-token/cache-env"
+STATE_OF=cache-no-token SUB=up run_case cache-no-token "$T" RUNNER_ENVIRONMENT=github-hosted PATH="$WORK/fakecache:$PATH" FAKE_OUT="$WORK/cc"
+assert "cache-no-token: passes" [ "$rc" = 0 ]
+assert "cache-no-token: says why" grep -qF 'no GitHub Actions cache token' <<<"$out"
+cache_up cache-classic-store cache-state FAKE_DRIVER_STATUS='[["Backing Filesystem","extfs"]]'
+assert "cache-classic-store: no cache" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+assert "cache-classic-store: says why" grep -qF 'classic image store' <<<"$out"
+cache_up cache-no-builds cache-state FAKE_CONFIG='{"services":{"db":{"image":"postgres:16"}}}'
+assert "cache-no-builds: no cache" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+cache_up cache-config-fails cache-state FAKE_CONFIG_FAIL=1
+assert "cache-config-fails: passes" [ "$rc" = 0 ]
+assert "cache-config-fails: no cache" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+assert "cache-config-fails: shows what docker compose said" grep -qF 'required variable X is missing a value' <<<"$out"
+cache_up cache-off cache-off-state
+assert "cache-off: no cache" grep -q '^COMPOSE_FILE=unset .* token=unset ' "$WORK/cc/rystic-env"
+assert "cache-off: the saved token is gone" [ ! -e "$WORK/state-cache-off/cache-env" ]
+# A compose-file gets the cache's file after its own, for up alone.
+mkdir -p "$WORK/cfile" && touch "$WORK/cfile/stack.yaml"
+expect_ok cache-compose-state "$L" INPUT_COMPOSE_FILE=stack.yaml INPUT_WORKING_DIRECTORY="$WORK/cfile" GITHUB_RUN_ID=7 GITHUB_JOB=test GITHUB_RUN_ATTEMPT=1
+CRED=$L cache_up cache-compose cache-compose-state
+assert "cache-compose: passes" [ "$rc" = 0 ]
+assert "cache-compose: reads the services from the compose-file alone" grep -qF "compose -p rystic-7-test-1 -f $WORK/cfile/stack.yaml config --format json" "$WORK/cc/docker-args"
+assert "cache-compose: up gets the cache's file after the compose-file's, and the token" \
+  grep -qE "^compose -p rystic-7-test-1 -f $WORK/cfile/stack.yaml -f $WORK/state-cache-compose/build-cache/compose.yaml up .*--build.* token=cache-token-value=$" "$WORK/cc/docker-args"
+assert "cache-compose: deletes the build records up made" grep -q '^buildx history rm compose-up ' "$WORK/cc/docker-args"
+# A compose-file starts no copies, so RYSTIC_COPIES leaves its cache on.
+CRED=$L cache_up cache-compose-copies cache-compose-state RYSTIC_COPIES=2
+assert "cache-compose-copies: caches" grep -qE " -f $WORK/state-cache-compose-copies/build-cache/compose.yaml up " "$WORK/cc/docker-args"
+rm -f "$WORK/cc/docker-args"
+STATE_OF=cache-compose SUB=down run_case cache-compose-down PATH="$WORK/fakecache:$PATH" FAKE_OUT="$WORK/cc"
+assert "cache-compose-down: down reads the compose-file alone" grep -qE "^compose -p rystic-7-test-1 -f $WORK/cfile/stack.yaml down " "$WORK/cc/docker-args"
+
 # --- the report: outcome, failing step and results ---------------------------------
 OK_STEPS=(OUTCOME_INSTALL=success OUTCOME_LOGIN=success OUTCOME_UP=success OUTCOME_START=success)
 CLI_RESULTS='{"schema":1,"simulators":[{"name":"pay","product":"stripe-twin","requests":12,"errors":1,"unmatched":2,"unsupported":[{"method":"POST","route":"/v1/terminal/readers","requests":2}]}],"gateway":{"tallied":true,"started_at":"2026-11-12T17:00:00Z","refused_hosts":[{"host":"api.resend.com","requests":3,"simulated_by":["resend-twin"],"add":["resend"]}],"truncated":false}}'

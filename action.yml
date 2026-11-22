@@ -57,6 +57,10 @@ inputs:
     description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) before the stack builds, freeing about 20 to 30 GB. Self-hosted runners, custom images and container jobs are left as they are.'
     required: false
     default: 'true'
+  build-cache:
+    description: 'On a GitHub-hosted Linux runner, keep the layers of the images your Compose files build in the repository''s GitHub Actions cache, one entry per working directory and service, so a later run rebuilds only the layers your change touches. Self-hosted runners, which keep Docker''s own cache, are left as they are.'
+    required: false
+    default: 'true'
   github-token:
     description: 'The token that finds the base commit''s earlier scenario results on a pull request. The default, the job''s own token, needs `permissions: actions: read`.'
     required: false
@@ -105,6 +109,7 @@ runs:
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
         INPUT_POST_RESULTS: ${{ inputs.post-results }}
         INPUT_FREE_DISK: ${{ inputs.free-disk }}
+        INPUT_BUILD_CACHE: ${{ inputs.build-cache }}
     # A failed clean-up leaves the disk as it is, never a failed test run.
     - id: disk
       continue-on-error: true
@@ -119,6 +124,20 @@ runs:
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
+    # GitHub gives the Actions cache's token to a JavaScript step, not a shell
+    # one: this saves it, readable by the runner's user alone, for up's builds,
+    # and up deletes it. A failure leaves the builds without the cache.
+    - id: cache
+      if: inputs.build-cache == 'true' && runner.environment == 'github-hosted' && runner.os == 'Linux'
+      continue-on-error: true
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('fs'), path = require('path');
+          const dir = process.env.RYSTIC_ACTION_STATE || path.join(process.env.RUNNER_TEMP, 'rystic-action');
+          const vars = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_CACHE_URL', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_SERVICE_V2'];
+          const lines = vars.filter((k) => process.env[k]).map((k) => `${k}=${process.env[k]}\n`);
+          fs.writeFileSync(path.join(dir, 'cache-env'), lines.join(''), { mode: 0o600 });
     - id: up
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'

@@ -1,0 +1,4 @@
+# The build cache test's app, which builds.
+services:
+  web:
+    build: .

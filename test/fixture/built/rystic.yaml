@@ -1,0 +1,8 @@
+# The build cache test's simulators: the GitHub simulator beside the app.
+version: 1
+project: rystic-action-build-cache
+services:
+  github:
+    product: github-pulls-twin
+    version: 0.0.22
+    scenario: github-pulls_bot_pr_queue
