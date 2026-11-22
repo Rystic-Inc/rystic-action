@@ -554,7 +554,7 @@ cmd_up() {
   if [ "$(state_get mode)" = compose ]; then
     local files=(-f "$file") rc=0
     if cache_ready; then
-      cache_file "$(dirname "$file")" docker compose -p "$project" -f "$file"
+      cache_file docker compose -p "$project" -f "$file"
       [ -z "$CACHE_FILE" ] || { files+=(-f "$CACHE_FILE") && list_builds; }
     fi
     # --build: a same-tag image left on a persistent runner would test old code.
@@ -594,10 +594,8 @@ cmd_up_rystic_compose() {
   local rc=0
   workdir
   export COMPOSE_PROJECT_NAME=$1
-  if cache_ready && compose_files; then
-    local first=${COMPOSE_FILES%%"$COMPOSE_SEP"*}
-    [[ $first == /* ]] || first=$PWD/$first
-    cache_file "$(dirname "$first")" env COMPOSE_FILE="$COMPOSE_FILES" COMPOSE_PATH_SEPARATOR="$COMPOSE_SEP" docker compose
+  if cache_ready && compose_files && single_copy; then
+    cache_file env COMPOSE_FILE="$COMPOSE_FILES" COMPOSE_PATH_SEPARATOR="$COMPOSE_SEP" docker compose
     if [ -n "$CACHE_FILE" ]; then
       export COMPOSE_FILE=$COMPOSE_FILES$COMPOSE_SEP$CACHE_FILE COMPOSE_PATH_SEPARATOR=$COMPOSE_SEP
       list_builds
@@ -719,16 +717,22 @@ compose_files() {
   return 1
 }
 
-# cache_file PROJECT COMPOSE...: sets CACHE_FILE to a Compose file that gives
-# each service COMPOSE builds a cache in the Actions cache, scoped to the
-# working directory, the runner's architecture and the service, and exports
-# CACHE_ENV for the builds; or sets it empty, saying why, when none builds or
-# its config does not read. Each keeps its context, relative to the PROJECT
-# folder as a copy of the stack moves it, so the file names no other folder.
-# A failed cache write is a warning, never a failed build.
+# single_copy: RYSTIC_COPIES starts one copy of the stack. Each copy builds
+# its own tree, which a cache file naming the first copy's contexts would not.
+single_copy() {
+  [ "${RYSTIC_COPIES:-1}" != 1 ] || return 0
+  note "RYSTIC_COPIES starts copies of the stack, which build their own trees: building without the build cache"
+  return 1
+}
+
+# cache_file COMPOSE...: sets CACHE_FILE to a Compose file that gives each
+# service COMPOSE builds a cache in the Actions cache, scoped to the working
+# directory, the runner's architecture and the service, and exports CACHE_ENV
+# for the builds; or sets it empty, saying why, when none builds or its config
+# does not read. Each keeps its own context, so rystic compose reads no other
+# folder from the file. A failed cache write is a warning, never a failed build.
 cache_file() {
-  local project=$1 builds key arch err=$STATE/cache-config.err
-  shift
+  local builds key arch err=$STATE/cache-config.err
   CACHE_FILE=''
   if ! builds=$("$@" config --format json 2>"$err" |
     jq -c '[.services // {} | to_entries[] | select(.value.build != null) | {name: .key, context: .value.build.context}]'); then
@@ -743,15 +747,9 @@ cache_file() {
   arch=$(tr '[:upper:]' '[:lower:]' <<<"${RUNNER_ARCH:-X64}")
   mkdir -p "$STATE/build-cache"
   CACHE_FILE=$STATE/build-cache/compose.yaml
-  jq --arg scope "rystic-$key-$arch-" --arg project "$project" '
-    def segments: split("/") | map(select(. != ""));
-    def relative($from): segments as $to | ($from | segments) as $f
-      | ([range([$to, $f] | map(length) | min) | select($to[.] != $f[.])] | first // ([$to, $f] | map(length) | min)) as $n
-      | ([range($n; $f | length) | ".."] + $to[$n:]) | if . == [] then "." else join("/") end;
-    {services: (map("scope=\($scope)\(.name)" as $s | {key: .name, value: {build: (
-      (if (.context // "") | startswith("/") then {context: (.context | relative($project))} elif .context then {context} else {} end)
-      + {cache_from: ["type=gha,\($s)"], cache_to: ["type=gha,mode=max,\($s),ignore-error=true"]})}}) | from_entries)}' \
-    <<<"$builds" >"$CACHE_FILE"
+  jq --arg scope "rystic-$key-$arch-" '{services: (map("scope=\($scope)\(.name)" as $s | {key: .name, value: {build: (
+    (if .context then {context} else {} end) + {cache_from: ["type=gha,\($s)"], cache_to: ["type=gha,mode=max,\($s),ignore-error=true"]})}})
+    | from_entries)}' <<<"$builds" >"$CACHE_FILE"
   export "${CACHE_ENV[@]}"
   note "caching the builds of $(jq -r '[.[].name] | join(" ")' <<<"$builds") in the GitHub Actions cache"
 }

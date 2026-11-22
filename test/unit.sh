@@ -399,8 +399,8 @@ assert "cache-up: the services that build are read from the app's file alone" \
 assert "cache-up: each service that builds reads and writes its own scope, and a failed write fails no build" jq -e --arg k "$KEY" '
   .services.web.build | del(.context) == {cache_from: ["type=gha,scope=rystic-\($k)-x64-web"], cache_to: ["type=gha,mode=max,scope=rystic-\($k)-x64-web,ignore-error=true"]}' "$OVERRIDE"
 assert "cache-up: only the services that build" jq -e '.services | keys == ["api", "lib", "web", "worker"]' "$OVERRIDE"
-# Each keeps its own context, relative to the project's folder, as a copy of the stack moves it.
-assert "cache-up: keeps each context, relative to the project's folder" jq -e '[.services[].build.context] == ["web", ".", "../capp-lib/src", "https://github.com/o/r.git#main"]' "$OVERRIDE"
+# Each keeps its own context, so rystic compose reads no other folder from the file.
+assert "cache-up: keeps each context" jq -e --arg app "$CAPP" '[.services[].build.context] == ["\($app)/web", $app, "\($app)-lib/src", "https://github.com/o/r.git#main"]' "$OVERRIDE"
 # BuildKit keeps a build's cache settings, the token among them, in its record: up deletes the records it made.
 assert "cache-up: deletes the build records up made" grep -q '^buildx history rm built-by-up ' "$WORK/cc/docker-args"
 assert "cache-up: keeps the ones made before it" bash -c '! grep -q "history rm earlier-build" "$1"' _ "$WORK/cc/docker-args"
@@ -416,6 +416,12 @@ cache_up cache-no-history cache-state FAKE_NO_HISTORY=1
 assert "cache-no-history: passes" [ "$rc" = 0 ]
 assert "cache-no-history: no cache where the build records cannot be deleted" grep -q '^COMPOSE_FILE=unset .* token=unset ' "$WORK/cc/rystic-env"
 assert "cache-no-history: says why" grep -qF 'cannot delete its build records' <<<"$out"
+# Copies of the stack each build their own tree: no cache.
+cache_up cache-copies cache-state RYSTIC_COPIES=2
+assert "cache-copies: no cache" grep -q '^COMPOSE_FILE=unset ' "$WORK/cc/rystic-env"
+assert "cache-copies: says why" grep -qF 'RYSTIC_COPIES starts copies of the stack' <<<"$out"
+cache_up cache-one-copy cache-state RYSTIC_COPIES=1
+assert "cache-one-copy: caches" grep -q "^COMPOSE_FILE=$CAPP/compose.yaml:" "$WORK/cc/rystic-env"
 # A record that cannot be listed or deleted is a warning, never a failed up.
 cache_up cache-history-gone cache-state FAKE_HISTORY_GONE=1
 assert "cache-history-gone: passes" [ "$rc" = 0 ]

@@ -127,7 +127,7 @@ A GitHub-hosted runner starts every job with an empty Docker cache, so without a
 - A pull request reads the cache its base branch saved, as well as its own.
 - It saves every layer of a multi-stage build (`mode=max`), so a run reuses a dependency stage whose output the final image doesn't keep. The repository's GitHub Actions cache holds 10 GB, and GitHub drops the least recently used entries past that.
 - A cache that can't be read or saved is a warning in the log, never a failed build.
-- It needs Docker's containerd image store, which GitHub's hosted Linux images use. On a runner without it, or when `rystic compose` would read your Compose files from `COMPOSE_FILE` in `.env` or a `COMPOSE_ENV_FILES` file, the step says why and builds without the cache. A `COMPOSE_FILE` set in the job's environment works.
+- It needs Docker's containerd image store, which GitHub's hosted Linux images use. On a runner without it, when `rystic compose` would read your Compose files from `COMPOSE_FILE` in `.env` or a `COMPOSE_ENV_FILES` file, or when `RYSTIC_COPIES` starts more than one copy of the stack, the step says why and builds without the cache. A `COMPOSE_FILE` set in the job's environment works.
 - GitHub gives the cache's token only to a JavaScript step, so the action reads it with `actions/github-script`. An organization that limits which actions may run must allow it. The action passes the token only to the build, never to your `start` and `run` commands, and deletes the build records Docker keeps it in.
 
 ## The results
