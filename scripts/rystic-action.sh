@@ -6,13 +6,15 @@
 #   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
 #             image preinstalls that no stack uses, in the background; up
 #             waits for it before it builds
-#   install   installs the rystic CLI at rystic-version and puts it on PATH
+#   install   installs the rystic CLI at rystic-version and puts it on PATH; a
+#             prerelease build comes from BUILDS_URL over the job's OIDC token
 #   login     with no credential set, trades the job's OIDC token for a key;
 #             then logs Docker in to registry.rystic.ai with the credential
 #   up        starts the stack: the stack-file's simulators (rystic up), the
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
-#             working directory's rystic.yaml pins (rystic compose --frozen up)
+#             working directory's rystic.yaml pins (rystic compose --frozen up;
+#             with a prerelease build, its simulator images first)
 #   baseline  on a pull request with rystic compose, writes .rystic/baseline.json:
 #             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
@@ -53,6 +55,10 @@ RESULTS_AUDIENCE=https://app.rystic.ai
 EXCHANGE_URL=${RYSTIC_EXCHANGE_URL:-https://www.rystic.ai/api/github/exchange}
 EXCHANGE_AUDIENCE=https://www.rystic.ai
 EXCHANGE_MAX_WAIT=30
+# A prerelease build's version, and where its files come from with a token for
+# RESULTS_AUDIENCE: the CLI, each simulator's image and the manifest of both.
+PRERELEASE='^0\.0\.0-dev\.[0-9]{12}\.g[0-9a-f]{12}$'
+BUILDS_URL=${RYSTIC_BUILDS_URL:-https://app.rystic.ai/v1/dev-builds}
 # The most of the test's output post sends, and the most it sends at all,
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
@@ -240,9 +246,13 @@ cmd_check_inputs() {
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
-  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
-  if [ "$mode" = rystic-compose ] && [ "$INPUT_RYSTIC_VERSION" != latest ] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
+  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ || $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] ||
+    die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
+  if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
     die "rystic compose needs rystic-version $COMPOSE_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION. With neither stack-file nor compose-file set, the action runs rystic compose with rystic.yaml."
+  fi
+  if [[ $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] && [ "$mode" != rystic-compose ]; then
+    echo "::notice title=rystic-action::with a $mode-file, the simulators run their released images, not rystic $INPUT_RYSTIC_VERSION's"
   fi
   local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
@@ -410,13 +420,151 @@ cmd_install() {
   version=$(input RYSTIC_VERSION)
   version=${version:-latest}
   mkdir -p "$BIN"
-  curl -fsSL --retry 3 "$INSTALL_URL" -o "$STATE/install.sh" || die "cannot download $INSTALL_URL"
-  if ! RYSTIC_VERSION=$version RYSTIC_BIN=$BIN RYSTIC_NO_LOGIN=1 CI=1 sh "$STATE/install.sh" >"$STATE/install.log" 2>&1; then
-    cat "$STATE/install.log"
-    die "installing rystic $version failed (see the lines above)"
+  if [[ $version =~ $PRERELEASE ]]; then
+    install_prerelease "$version"
+  else
+    curl -fsSL --retry 3 "$INSTALL_URL" -o "$STATE/install.sh" || die "cannot download $INSTALL_URL"
+    if ! RYSTIC_VERSION=$version RYSTIC_BIN=$BIN RYSTIC_NO_LOGIN=1 CI=1 sh "$STATE/install.sh" >"$STATE/install.log" 2>&1; then
+      cat "$STATE/install.log"
+      die "installing rystic $version failed (see the lines above)"
+    fi
+    grep '^installed rystic' "$STATE/install.log" || true
   fi
-  grep '^installed rystic' "$STATE/install.log" || true
+  save_cli
   [ -z "${GITHUB_PATH:-}" ] || echo "$BIN" >>"$GITHUB_PATH"
+}
+
+# save_cli: saves the installed CLI's version and commit for post, or nothing.
+# Best effort, and bounded: the CLI also asks Docker what runs.
+save_cli() {
+  local cli limit=()
+  if command -v timeout >/dev/null; then limit=(timeout 30); elif command -v gtimeout >/dev/null; then limit=(gtimeout 30); fi
+  cli=$(${limit[@]+"${limit[@]}"} "$BIN/rystic" version --json 2>/dev/null </dev/null | jq -ce '.data.cli
+    | {version: (.version | strings | select(test("^[0-9A-Za-z.+-]{1,64}$")))}
+      + (.commit | if type == "string" and test("^[0-9a-f]{7,40}$") then {commit: .} else {} end)' 2>/dev/null) || cli=''
+  if [ -n "$cli" ]; then state_set cli "$cli"; else rm -f "$STATE/vars/cli"; fi
+}
+
+# app_token WHAT: sets APP_TOKEN to the job's OIDC token for RESULTS_AUDIENCE,
+# masked, or fails saying why there is none; WHAT names what it is for.
+app_token() {
+  has_oidc || die "$1 needs the job's OIDC token: grant the job permissions: id-token: write"
+  APP_TOKEN=$(oidc_token "$RESULTS_AUDIENCE") || APP_TOKEN=''
+  [ -n "$APP_TOKEN" ] || die "GitHub gave the job no OIDC token for $RESULTS_AUDIENCE, which $1 needs. Try the run again."
+  echo "::add-mask::$APP_TOKEN"
+}
+
+# build_get TOKEN VERSION FILE OUT: downloads FILE of prerelease build VERSION
+# to OUT. The route answers with a redirect to the file, followed with no
+# token; a 404 or 410 fails with what it means, never a body's markup.
+build_get() {
+  local answer status location url=$BUILDS_URL/$2/$3 message
+  answer=$(printf 'header = "Authorization: Bearer %s"\n' "$1" |
+    curl -sS --max-time 60 --retry 2 --config - -o "$4" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null) || answer=000
+  status=${answer%% *} location=${answer#* }
+  case $status in
+    301 | 302 | 303 | 307 | 308)
+      [[ $location =~ ^https?:// ]] || die "$BUILDS_URL answered $3 of rystic $2 with no place to download it from"
+      curl -fsS --max-time 900 --retry 3 -o "$4" "$location" 2>/dev/null || die "downloading $3 of rystic $2 failed. Try the run again."
+      ;;
+    200) ;;
+    404)
+      [[ $3 == manifest.json ]] || die "rystic $2 has no $3"
+      die "rystic version $2 does not exist"
+      ;;
+    410)
+      message=$(jq -r '(.message // .error) | strings' "$4" 2>/dev/null) || message=$(head -c 500 "$4")
+      die "$(one_line "${message:-rystic version $2 is no longer available}")"
+      ;;
+    000) die "could not reach $BUILDS_URL to download rystic $2. Try the run again." ;;
+    *) die "$BUILDS_URL did not give $3 of rystic $2 (HTTP $status). Try the run again." ;;
+  esac
+}
+
+sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'; }
+
+# build_check MANIFEST NAME FILE: FILE is the manifest's file NAME, by its sha256.
+build_check() {
+  local want
+  want=$(jq -r --arg n "$2" '[.files[]? | objects | select(.name == $n) | .sha256 | strings][0] // empty' "$1" 2>/dev/null) || want=''
+  [[ $want =~ ^[0-9a-f]{64}$ ]] || die "the manifest of rystic $(jq -r .version "$1") does not list $2"
+  [ "$(sha256_of "$3")" = "$want" ] || die "the downloaded $2 does not match the sha256 its manifest lists. Try the run again."
+}
+
+# install_prerelease VERSION: installs prerelease build VERSION's CLI, and
+# keeps its manifest for up.
+install_prerelease() {
+  local v=$1 dir=$STATE/prerelease out
+  app_token "rystic-version $v"
+  rm -rf "$dir" && mkdir -p "$dir"
+  build_get "$APP_TOKEN" "$v" manifest.json "$dir/manifest.json"
+  jq -e --arg v "$v" '.version == $v and (.files | type == "array") and ((.simulators // []) | type == "array")' "$dir/manifest.json" >/dev/null 2>&1 ||
+    die "the manifest of rystic $v could not be read"
+  build_get "$APP_TOKEN" "$v" rystic "$dir/rystic"
+  build_check "$dir/manifest.json" rystic "$dir/rystic"
+  chmod +x "$dir/rystic" && mv "$dir/rystic" "$BIN/rystic"
+  out=$("$BIN/rystic" --version 2>&1) || die "rystic $v does not run on this runner (it is built for Linux on x86-64): $(one_line "$out")"
+  note "installed rystic $v → $BIN/rystic"
+  printf '%s\n' "$out"
+}
+
+# prerelease_images VERSION: loads the image of each simulator prerelease
+# build VERSION lists that the stack runs, tagged as each image rystic compose
+# starts for it, which up then starts by tag; down removes those tags. The
+# config holds the credential, so it reaches jq through a pipe, never a file.
+prerelease_images() {
+  local v=$1 manifest=$STATE/prerelease/manifest.json config places name image file refs ref
+  jq -e '(.simulators // []) | type == "array" and all(type == "object" and (.name | type == "string")
+      and (.image | type == "string") and (.file | type == "string"))' "$manifest" >/dev/null 2>&1 ||
+    die "the manifest of rystic $v lists a simulator it cannot read"
+  config=$(rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") || {
+    cat "$STATE/config.err"
+    die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
+  }
+  # One line per simulator the stack runs: its name, image, file and each image rystic compose starts for it.
+  places=$(printf '%s' "$config" | jq -nr --slurpfile m "$manifest" '[inputs] | if length != 1 then error("not one document") else .[0] end
+    | if (.services | type) != "object" then error("no services") else . end
+    | [.services[] | objects | {image: .image, product: ((.labels // {})
+        | if type == "object" then .["ai.rystic.product"]
+          elif type == "array" then (map(strings | select(startswith("ai.rystic.product=")) | ltrimstr("ai.rystic.product="))[0])
+          else null end)}] as $services
+    | ($m[0].simulators // [])[] as $s
+    | [$services[] | select(.product == $s.name + "-twin" or .product == $s.name) | .image] | unique
+    | if length == 0 then empty elif all(type == "string") then [$s.name, $s.image, $s.file, join(" ")] | @tsv else error("an image is not named") end' 2>/dev/null) ||
+    die "the output of rystic compose config could not be read, so the images of rystic $v's simulators could not be placed"
+  while IFS=$'\t' read -r name image file refs; do
+    [ -n "$name" ] || continue
+    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ && $file =~ ^images/[a-z0-9][a-z0-9-]*\.tar\.gz$ && $image =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] ||
+      die "the manifest of rystic $v lists a simulator it cannot place"
+    [[ $refs =~ ^[A-Za-z0-9._/:@\ -]+$ ]] || die "rystic compose names an image for the $name simulator that docker cannot tag: $(one_line "$refs")"
+    for ref in $refs; do
+      [[ $ref != *@* ]] || die "rystic compose pins $ref by digest, so the $name simulator of rystic $v cannot take its place"
+    done
+    # A token per file: one lasts minutes, and an image can take as long.
+    app_token "rystic-version $v"
+    build_get "$APP_TOKEN" "$v" "$file" "$STATE/prerelease/image.tar.gz"
+    build_check "$manifest" "$file" "$STATE/prerelease/image.tar.gz"
+    docker load -i "$STATE/prerelease/image.tar.gz" </dev/null >/dev/null || die "docker could not load the $name simulator's image of rystic $v"
+    rm -f "$STATE/prerelease/image.tar.gz"
+    docker image inspect "$image" </dev/null >/dev/null 2>&1 || die "the $name simulator's image file of rystic $v holds no $image"
+    printf '%s\n' "$image" >>"$STATE/prerelease/tags"
+    for ref in $refs; do
+      docker tag "$image" "$ref" </dev/null || die "docker could not tag $image as $ref"
+      printf '%s\n' "$ref" >>"$STATE/prerelease/tags"
+      note "the $name simulator runs rystic $v's image, as $ref"
+    done
+  done <<<"$places"
+}
+
+# untag_prerelease: removes the tags prerelease_images made, so a runner that
+# stays up never starts a prerelease image for a released one.
+untag_prerelease() {
+  local tag
+  [ -f "$STATE/prerelease/tags" ] && command -v docker >/dev/null || return 0
+  while IFS= read -r tag; do
+    [ -z "$tag" ] || docker rmi "$tag" </dev/null >/dev/null 2>&1 || true
+  done <"$STATE/prerelease/tags"
+  rm -f "$STATE/prerelease/tags"
 }
 
 cmd_login() {
@@ -574,11 +722,16 @@ cmd_up() {
 # the simulators rystic.yaml pins, which --frozen keeps as committed. The
 # marker dates the start, so report never takes an earlier run's results.
 cmd_up_rystic_compose() {
-  local rc=0
+  local rc=0 version pin=()
   workdir
   export COMPOSE_PROJECT_NAME=$1
+  version=$(input RYSTIC_VERSION)
+  if [[ $version =~ $PRERELEASE ]]; then
+    prerelease_images "$version"
+    pin=(--no-digest)
+  fi
   : >"$STATE/up-started"
-  rystic compose --frozen up -d --build --wait-timeout "$2" || rc=$?
+  rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2" || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
@@ -902,6 +1055,7 @@ cmd_down() {
     (workdir && COMPOSE_PROJECT_NAME=$project rystic compose down -v --remove-orphans --rmi local) ||
       echo "::warning title=rystic-action::rystic compose down failed; the stack's containers may still run on this runner"
   fi
+  untag_prerelease
   if [ "$mode" = stack ] && command -v rystic >/dev/null; then
     if [ -n "$project" ]; then
       rystic down --project "$project" || echo "::warning title=rystic-action::rystic down failed; simulators may still run on this runner"
@@ -1028,7 +1182,8 @@ cmd_test() {
 }
 
 # cmd_post: with post-results, sends the outcome and failing step report
-# wrote, the end of the test's output, the run's length and results.json to
+# wrote, the end of the test's output, the run's length, the CLI's version and
+# commit install saved, and results.json to
 # the Shipyard GitHub App, which posts a check and a pull request comment. It
 # authenticates with the job's GitHub OIDC token, which it masks, so the
 # workflow holds no secret. Every failure is a warning.
@@ -1098,8 +1253,10 @@ cmd_post() {
 # first characters go too, as many as the longest secret and the 3 a split
 # character can add, then it keeps its last POST_LOG_BYTES characters.
 post_payload() {
+  local cli
+  cli=$(jq -ce 'objects' "$STATE/vars/cli" 2>/dev/null) || cli=null
   jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
-    --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" '
+    --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" --argjson cli "$cli" '
     [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
       | .value | (., (split("\n")[] | (sub("^\\s+"; "") | sub("\\s+$"; "")) as $t | if $t == "" then empty else ., $t end))
       | select(length >= 8)]
@@ -1108,7 +1265,8 @@ post_payload() {
     | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
     | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
        log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
-       results: (if $drop then null else $r[0] end)}'
+       results: (if $drop then null else $r[0] end)}
+    + (if $cli == null then {} else {cli: $cli} end)'
 }
 
 docker_host
