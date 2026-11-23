@@ -1376,7 +1376,7 @@ assert "pre-bad-sha: installs nothing" [ ! -e "$WORK/state-pre-bad-sha-check/bin
 jq '.version = "0.0.0-dev.202611222142.g333333333333"' "$WORK/builds/$PRE_V/manifest.json" >"$WORK/m.json"
 mkdir -p "$WORK/builds/0.0.0-dev.202611222142.g444444444444" && cp "$WORK/m.json" "$WORK/builds/0.0.0-dev.202611222142.g444444444444/manifest.json"
 pre_case pre-wrong-manifest 0.0.0-dev.202611222142.g444444444444 "${PRE_OIDC[@]}"
-assert "pre-wrong-manifest: fails" grep -qF 'manifest' <<<"$out"
+assert "pre-wrong-manifest: fails" grep -qF 'the manifest of rystic 0.0.0-dev.202611222142.g444444444444 could not be read' <<<"$out"
 assert "pre-wrong-manifest: installs nothing" [ ! -e "$WORK/state-pre-wrong-manifest-check/bin/rystic" ]
 
 # up loads each simulator image the build lists that the stack runs, tagged
@@ -1394,6 +1394,12 @@ assert "pre-up: fetches no image the stack does not run" bash -c '! grep -q mong
 assert "pre-up: the store gets no token" [ "$(route_auth store | awk '{ print $1 }' | sort -u)" = none ]
 assert "pre-up: says what it loaded" grep -qF "registry.rystic.ai/stripe-twin:0.0.33" <<<"$out"
 never_echoes "pre-up: OIDC token" "$PRE_JWT"
+# down removes the tags up made, so a runner that stays up never starts the image for a release.
+rm -f "$WORK/pre/"*args
+STATE_OF=pre-install-check SUB='down' run_case pre-down "${PRE_PATH[@]}"
+assert "pre-down: untags each image up tagged" bash -c 'for t in registry.rystic.ai/stripe-twin:0.0.33 registry.rystic.ai/stripe-twin:0.0.31 "rystic-dev/stripe:$2"; do
+  grep -qx "rmi $t" "$1" || exit 1; done' _ "$WORK/pre/docker-args" "$PRE_V"
+assert "pre-down: once" [ ! -e "$PRE_STATE/prerelease/tags" ]
 # An image file that does not match the manifest is never loaded.
 cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-bad-check"
 echo tampered | gzip -n >>"$WORK/builds/$PRE_V/images/stripe.tar.gz"
@@ -1417,6 +1423,38 @@ STATE_OF=pre-up-bad-check SUB='up' run_case pre-up-none "$T" "${PRE_OIDC[@]}" "$
 assert "pre-up-none: passes" [ "$rc" = 0 ]
 assert "pre-up-none: loads nothing" bash -c '! grep -q "^load" "$1" 2>/dev/null' _ "$WORK/pre/docker-args"
 assert "pre-up-none: starts the stack by tag" grep -qx 'compose --frozen --no-digest up -d --build --wait-timeout 5' "$WORK/pre/rystic-args"
+# What up cannot read or place fails the step before anything starts.
+cp "$WORK/pre/config.json" "$WORK/config.keep"
+# pre_up_fails NAME WANT: up in a fresh copy of the installed state fails saying WANT, and starts nothing.
+pre_up_fails() {
+  rm -rf "$WORK/state-$1-check" "$WORK/pre/"*args && cp -R "$WORK/state-pre-install-check" "$WORK/state-$1-check"
+  [ -z "${PRE_MANIFEST:-}" ] || printf '%s' "$PRE_MANIFEST" >"$WORK/state-$1-check/prerelease/manifest.json"
+  STATE_OF=$1-check SUB='up' run_case "$1" "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}"
+  assert "$1: fails" [ "$rc" != 0 ]
+  assert "$1: says why" grep -qF -- "$2" <<<"$out"
+  assert "$1: starts nothing" bash -c '! grep -q " up " "$1"' _ "$WORK/pre/rystic-args"
+}
+{ echo 'warning: a line before the JSON'; cat "$WORK/config.keep"; } >"$WORK/pre/config.json"
+pre_up_fails pre-up-config-text 'the output of rystic compose config could not be read'
+echo '{"services": []}' >"$WORK/pre/config.json"
+pre_up_fails pre-up-config-no-services 'the output of rystic compose config could not be read'
+jq '.services.pay.image = "registry.rystic.ai/stripe-twin@sha256:0000000000000000000000000000000000000000000000000000000000000000"' "$WORK/config.keep" >"$WORK/pre/config.json"
+pre_up_fails pre-up-digest 'pins registry.rystic.ai/stripe-twin@sha256:'
+cp "$WORK/config.keep" "$WORK/pre/config.json"
+PRE_MANIFEST=$(jq -c '.simulators[0].image = null' "$PRE_STATE/prerelease/manifest.json") pre_up_fails pre-up-manifest-null 'lists a simulator it cannot read'
+mv "$WORK/builds/$PRE_V/images/stripe.tar.gz" "$WORK/stripe.keep"
+pre_up_fails pre-up-image-gone "rystic version $PRE_V does not exist"
+mv "$WORK/stripe.keep" "$WORK/builds/$PRE_V/images/stripe.tar.gz"
+printf '#!/usr/bin/env bash\necho "$*" >>"$FAKE_OUT/rystic-args"\necho "no such service" >&2\nexit 3\n' >"$WORK/fakepre/rystic-fails"
+chmod +x "$WORK/fakepre/rystic-fails"
+cp "$WORK/fakepre/rystic" "$WORK/rystic.keep" && cp "$WORK/fakepre/rystic-fails" "$WORK/fakepre/rystic"
+pre_up_fails pre-up-config-fails 'rystic compose config failed'
+assert "pre-up-config-fails: shows what it said" grep -qF 'no such service' <<<"$out"
+cp "$WORK/rystic.keep" "$WORK/fakepre/rystic"
+# With a stack-file or compose-file, a prerelease CLI runs released simulators, and says so.
+expect_ok pre-stack-file "$L" "$STACK" INPUT_RYSTIC_VERSION=$PRE_V
+assert "pre-stack-file: says the simulators are released ones" grep -qF '::notice title=rystic-action::with a stack-file, the simulators run their released images' <<<"$out"
+
 # A release's up is as before: no config call, digests pinned.
 run_case pre-release-check "$T" "$APP"
 rm -f "$WORK/pre/"*args

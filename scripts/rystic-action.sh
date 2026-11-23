@@ -251,6 +251,9 @@ cmd_check_inputs() {
   if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
     die "rystic compose needs rystic-version $COMPOSE_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION. With neither stack-file nor compose-file set, the action runs rystic compose with rystic.yaml."
   fi
+  if [[ $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] && [ "$mode" != rystic-compose ]; then
+    echo "::notice title=rystic-action::with a $mode-file, the simulators run their released images, not rystic $INPUT_RYSTIC_VERSION's"
+  fi
   local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
     die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
@@ -504,34 +507,61 @@ install_prerelease() {
 
 # prerelease_images VERSION: loads the image of each simulator prerelease
 # build VERSION lists that the stack runs, tagged as each image rystic compose
-# starts for it, which up then starts by tag. Run in the working directory.
+# starts for it, which up then starts by tag; down removes those tags. The
+# config holds the credential, so it reaches jq through a pipe, never a file.
 prerelease_images() {
-  local v=$1 manifest=$STATE/prerelease/manifest.json config name image file refs ref
-  APP_TOKEN=''
+  local v=$1 manifest=$STATE/prerelease/manifest.json config places name image file refs ref
+  jq -e '(.simulators // []) | type == "array" and all(type == "object" and (.name | type == "string")
+      and (.image | type == "string") and (.file | type == "string"))' "$manifest" >/dev/null 2>&1 ||
+    die "the manifest of rystic $v lists a simulator it cannot read"
   config=$(rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") || {
     cat "$STATE/config.err"
     die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
   }
-  while IFS=$'\t' read -r name image file; do
+  # One line per simulator the stack runs: its name, image, file and each image rystic compose starts for it.
+  places=$(printf '%s' "$config" | jq -r --slurpfile m "$manifest" '
+    if (.services | type) != "object" then error("no services") else . end
+    | [.services[] | objects | {image: .image, product: ((.labels // {})
+        | if type == "object" then .["ai.rystic.product"]
+          elif type == "array" then (map(strings | select(startswith("ai.rystic.product=")) | ltrimstr("ai.rystic.product="))[0])
+          else null end)}] as $services
+    | ($m[0].simulators // [])[] as $s
+    | [$services[] | select(.product == $s.name + "-twin" or .product == $s.name) | .image] | unique
+    | if length == 0 then empty elif all(type == "string") then [$s.name, $s.image, $s.file, join(" ")] | @tsv else error("an image is not named") end' 2>/dev/null) ||
+    die "the output of rystic compose config could not be read, so the images of rystic $v's simulators could not be placed"
+  while IFS=$'\t' read -r name image file refs; do
+    [ -n "$name" ] || continue
     [[ $name =~ ^[a-z0-9][a-z0-9-]*$ && $file =~ ^images/[a-z0-9][a-z0-9-]*\.tar\.gz$ && $image =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] ||
       die "the manifest of rystic $v lists a simulator it cannot place"
-    refs=$(jq -r --arg p "$name-twin" --arg n "$name" '[.services[]? | objects
-      | select(((.labels // {}) | if type == "object" then .["ai.rystic.product"]
-          else (map(strings | select(startswith("ai.rystic.product=")) | ltrimstr("ai.rystic.product="))[0]) end) as $l | $l == $p or $l == $n)
-      | .image | strings] | unique[]' <<<"$config") || refs=''
-    [ -n "$refs" ] || continue
-    [ -n "$APP_TOKEN" ] || app_token "rystic-version $v"
+    [[ $refs =~ ^[A-Za-z0-9._/:@\ -]+$ ]] || die "rystic compose names an image for the $name simulator that docker cannot tag: $(one_line "$refs")"
+    for ref in $refs; do
+      [[ $ref != *@* ]] || die "rystic compose pins $ref by digest, so the $name simulator of rystic $v cannot take its place"
+    done
+    # A token per file: one lasts minutes, and an image can take as long.
+    app_token "rystic-version $v"
     build_get "$APP_TOKEN" "$v" "$file" "$STATE/prerelease/image.tar.gz"
     build_check "$manifest" "$file" "$STATE/prerelease/image.tar.gz"
     docker load -i "$STATE/prerelease/image.tar.gz" </dev/null >/dev/null || die "docker could not load the $name simulator's image of rystic $v"
     rm -f "$STATE/prerelease/image.tar.gz"
     docker image inspect "$image" </dev/null >/dev/null 2>&1 || die "the $name simulator's image file of rystic $v holds no $image"
-    while IFS= read -r ref; do
-      [[ $ref != *@* ]] || die "rystic compose pins $ref by digest, so the $name simulator of rystic $v cannot take its place"
+    printf '%s\n' "$image" >>"$STATE/prerelease/tags"
+    for ref in $refs; do
       docker tag "$image" "$ref" </dev/null || die "docker could not tag $image as $ref"
+      printf '%s\n' "$ref" >>"$STATE/prerelease/tags"
       note "the $name simulator runs rystic $v's image, as $ref"
-    done <<<"$refs"
-  done < <(jq -r '.simulators[]? | objects | [.name, .image, .file] | map(strings) | select(length == 3) | @tsv' "$manifest")
+    done
+  done <<<"$places"
+}
+
+# untag_prerelease: removes the tags prerelease_images made, so a runner that
+# stays up never starts a prerelease image for a released one.
+untag_prerelease() {
+  local tag
+  [ -f "$STATE/prerelease/tags" ] && command -v docker >/dev/null || return 0
+  while IFS= read -r tag; do
+    [ -z "$tag" ] || docker rmi "$tag" </dev/null >/dev/null 2>&1 || true
+  done <"$STATE/prerelease/tags"
+  rm -f "$STATE/prerelease/tags"
 }
 
 cmd_login() {
@@ -1022,6 +1052,7 @@ cmd_down() {
     (workdir && COMPOSE_PROJECT_NAME=$project rystic compose down -v --remove-orphans --rmi local) ||
       echo "::warning title=rystic-action::rystic compose down failed; the stack's containers may still run on this runner"
   fi
+  untag_prerelease
   if [ "$mode" = stack ] && command -v rystic >/dev/null; then
     if [ -n "$project" ]; then
       rystic down --project "$project" || echo "::warning title=rystic-action::rystic down failed; simulators may still run on this runner"
