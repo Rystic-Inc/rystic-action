@@ -3,6 +3,9 @@
 #
 #   check     validates the inputs and the credential's shape, masks the
 #             credential, and saves the other inputs for the later steps
+#   started   with post-results, tells the Shipyard GitHub App the run has
+#             started, so its check shows in progress until post sends the
+#             results; a failure is a notice, never a failed run
 #   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
 #             image preinstalls that no stack uses, in the background; up
 #             waits for it before it builds
@@ -47,8 +50,10 @@ export DOCKER_CONFIG=$STATE/docker-config
 export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
-# Where post sends the results, and the audience of the token it sends.
+# Where post sends the results and started says the run began, and the
+# audience of the token both send.
 RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
+STARTED_URL=${RYSTIC_STARTED_URL:-https://app.rystic.ai/v1/runs/started}
 RESULTS_AUDIENCE=https://app.rystic.ai
 # Where login trades the job's OIDC token for a key, and its token's audience,
 # which the results URL refuses; the most it waits on a Retry-After.
@@ -1245,6 +1250,30 @@ cmd_post() {
   rm -f "$answer"
 }
 
+# cmd_started: with post-results, tells the Shipyard GitHub App over the job's
+# OIDC token, which it masks, that the run has started, so the App shows the
+# run's Shipyard check in progress until post sends the results. It sends no
+# body. Without a token it says nothing, leaving post to warn; any other
+# failure is a notice, and the check then appears once the results are in.
+cmd_started() {
+  [ "$(input POST_RESULTS)" = true ] || return 0
+  has_oidc || return 0
+  local tok status answer=$STATE/started-answer.json
+  tok=$(oidc_token "$RESULTS_AUDIENCE") || tok=''
+  if [ -z "$tok" ]; then
+    echo "::notice title=rystic-action::GitHub gave no OIDC token, so Shipyard shows the run once its results are in"
+    return 0
+  fi
+  echo "::add-mask::$tok"
+  status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
+    curl -sS --max-time 10 --retry 1 --config - --data-binary '' -o "$answer" -w '%{http_code}' "$STARTED_URL" 2>/dev/null) || status=000
+  case $status in
+    2??) note "Shipyard shows the run in progress: $(jq -r '.check_run_url // empty' "$answer" 2>/dev/null)" ;;
+    *) echo "::notice title=rystic-action::Shipyard did not take the start of the run (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
+  esac
+  rm -f "$answer"
+}
+
 # post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
 # without results.json when DROP is true. The log loses each value, and each
 # non-blank line of one, as is and trimmed, of 8 or more characters held by
@@ -1271,7 +1300,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post) "cmd_$1" ;;
+  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post" ;;
+  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post" ;;
 esac
