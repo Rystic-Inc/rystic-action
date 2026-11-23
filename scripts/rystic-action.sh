@@ -468,7 +468,10 @@ build_get() {
       curl -fsS --max-time 900 --retry 3 -o "$4" "$location" 2>/dev/null || die "downloading $3 of rystic $2 failed. Try the run again."
       ;;
     200) ;;
-    404) die "rystic version $2 does not exist" ;;
+    404)
+      [[ $3 == images/* ]] && die "rystic $2 has no $3"
+      die "rystic version $2 does not exist"
+      ;;
     410)
       message=$(jq -r '(.message // .error) | strings' "$4" 2>/dev/null) || message=$(head -c 500 "$4")
       die "$(one_line "${message:-rystic version $2 is no longer available}")"
@@ -519,8 +522,8 @@ prerelease_images() {
     die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
   }
   # One line per simulator the stack runs: its name, image, file and each image rystic compose starts for it.
-  places=$(printf '%s' "$config" | jq -r --slurpfile m "$manifest" '
-    if (.services | type) != "object" then error("no services") else . end
+  places=$(printf '%s' "$config" | jq -nr --slurpfile m "$manifest" '[inputs] | if length != 1 then error("not one document") else .[0] end
+    | if (.services | type) != "object" then error("no services") else . end
     | [.services[] | objects | {image: .image, product: ((.labels // {})
         | if type == "object" then .["ai.rystic.product"]
           elif type == "array" then (map(strings | select(startswith("ai.rystic.product=")) | ltrimstr("ai.rystic.product="))[0])

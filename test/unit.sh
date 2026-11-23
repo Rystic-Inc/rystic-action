@@ -1438,12 +1438,18 @@ pre_up_fails() {
 pre_up_fails pre-up-config-text 'the output of rystic compose config could not be read'
 echo '{"services": []}' >"$WORK/pre/config.json"
 pre_up_fails pre-up-config-no-services 'the output of rystic compose config could not be read'
+: >"$WORK/pre/config.json"
+pre_up_fails pre-up-config-empty 'the output of rystic compose config could not be read'
+printf ' \n\t\n' >"$WORK/pre/config.json"
+pre_up_fails pre-up-config-blank 'the output of rystic compose config could not be read'
+cat "$WORK/config.keep" "$WORK/config.keep" >"$WORK/pre/config.json"
+pre_up_fails pre-up-config-twice 'the output of rystic compose config could not be read'
 jq '.services.pay.image = "registry.rystic.ai/stripe-twin@sha256:0000000000000000000000000000000000000000000000000000000000000000"' "$WORK/config.keep" >"$WORK/pre/config.json"
 pre_up_fails pre-up-digest 'pins registry.rystic.ai/stripe-twin@sha256:'
 cp "$WORK/config.keep" "$WORK/pre/config.json"
 PRE_MANIFEST=$(jq -c '.simulators[0].image = null' "$PRE_STATE/prerelease/manifest.json") pre_up_fails pre-up-manifest-null 'lists a simulator it cannot read'
 mv "$WORK/builds/$PRE_V/images/stripe.tar.gz" "$WORK/stripe.keep"
-pre_up_fails pre-up-image-gone "rystic version $PRE_V does not exist"
+pre_up_fails pre-up-image-gone "rystic $PRE_V has no images/stripe.tar.gz"
 mv "$WORK/stripe.keep" "$WORK/builds/$PRE_V/images/stripe.tar.gz"
 printf '#!/usr/bin/env bash\necho "$*" >>"$FAKE_OUT/rystic-args"\necho "no such service" >&2\nexit 3\n' >"$WORK/fakepre/rystic-fails"
 chmod +x "$WORK/fakepre/rystic-fails"
