@@ -469,7 +469,7 @@ build_get() {
       ;;
     200) ;;
     404)
-      [[ $3 == images/* ]] && die "rystic $2 has no $3"
+      [[ $3 == manifest.json ]] || die "rystic $2 has no $3"
       die "rystic version $2 does not exist"
       ;;
     410)

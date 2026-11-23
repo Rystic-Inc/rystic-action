@@ -1357,6 +1357,11 @@ assert "pre-expired: fails with the App's message" grep -qxF '::error title=ryst
 printf '{"error":"dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04"}' >"$WORK/builds/0.0.0-dev.202611010000.g111111111111/GONE"
 pre_case pre-expired-json 0.0.0-dev.202611010000.g111111111111 "${PRE_OIDC[@]}"
 assert "pre-expired-json: fails with the App's message" grep -qxF '::error title=rystic-action::dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04' <<<"$out"
+# A version whose manifest is there but whose CLI is not names the missing file.
+mv "$WORK/builds/$PRE_V/rystic" "$WORK/cli.keep"
+pre_case pre-cli-gone "$PRE_V" "${PRE_OIDC[@]}"
+mv "$WORK/cli.keep" "$WORK/builds/$PRE_V/rystic"
+assert "pre-cli-gone: fails naming the file" grep -qxF "::error title=rystic-action::rystic $PRE_V has no rystic" <<<"$out"
 pre_case pre-no-oidc "$PRE_V" RYSTIC_BUILDS_URL="http://127.0.0.1:$BUILDS_PORT/v1/dev-builds"
 assert "pre-no-oidc: fails" [ "$rc" != 0 ]
 assert "pre-no-oidc: says what to grant" grep -qF 'permissions: id-token: write' <<<"$out"
