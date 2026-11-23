@@ -186,6 +186,13 @@ expect_fail strict-with-compose 'strict applies to a stack-file' "$L" "$COMPOSE"
 expect_fail wait-for-not-url 'wait-for must be an http:// or https:// URL' "$L" "$STACK" INPUT_WAIT_FOR=localhost:3000
 expect_fail wait-timeout-not-number 'wait-timeout must be a whole number of seconds' "$L" "$STACK" INPUT_WAIT_TIMEOUT=2m
 expect_fail rystic-version-not-version 'rystic-version must be a version' "$L" "$STACK" INPUT_RYSTIC_VERSION='v1; rm -rf /'
+# A prerelease build's version passes; one a character off is refused as any other.
+PRE_V=0.0.0-dev.202611222142.g24d20b7446ab
+expect_ok rystic-version-prerelease "$L" "$STACK" INPUT_RYSTIC_VERSION=$PRE_V
+for v in 0.0.0-dev.20261122214.g24d20b7446ab 0.0.0-dev.202611222142.g24D20b7446ab 0.0.0-dev.202611222142.g24d20b7446a \
+  0.0.0-dev.202611222142.24d20b7446ab 1.0.0-dev.202611222142.g24d20b7446ab "$PRE_V; rm -rf /" "$PRE_V"$'\n' 0.0.0-dev latest-dev; do
+  expect_fail "rystic-version-prerelease-malformed $v" 'rystic-version must be a version such as 0.0.41, or latest; not ' "$L" "$STACK" INPUT_RYSTIC_VERSION="$v"
+done
 expect_fail logs-name-slash 'logs-name' "$L" "$STACK" INPUT_LOGS_NAME=a/b
 expect_fail logs-name-backslash 'logs-name' "$L" "$STACK" INPUT_LOGS_NAME='a\b'
 expect_ok logs-name-space "$L" "$STACK" INPUT_LOGS_NAME='logs node 20'
@@ -273,6 +280,8 @@ expect_ok rystic-compose-cli-1.0.0 "$T" "$APP" INPUT_RYSTIC_VERSION=1.0.0
 for v in 0.0.44 0.0.9 0.0.4 0.0.43; do
   expect_fail "rystic-compose-cli-$v" 'rystic compose needs rystic-version 0.0.45 or newer' "$T" "$APP" INPUT_RYSTIC_VERSION=$v
 done
+# A prerelease build is newer than every release rystic compose needs.
+expect_ok rystic-compose-cli-prerelease "$T" "$APP" INPUT_RYSTIC_VERSION=$PRE_V
 expect_fail rystic-compose-strict 'strict applies to a stack-file' "$T" "$APP" INPUT_STRICT=true
 # A file input wins over the rystic.yaml beside it.
 expect_ok stack-file-beside-rystic-yaml "$T" "$APP" INPUT_STACK_FILE=rystic.yaml
@@ -1214,6 +1223,214 @@ run_case exchange-nodocker-check "$STACK" "${EX_OIDC[@]}"
 STATE_OF=exchange-nodocker-check SUB='login' run_case exchange-nodocker "${EX_OIDC[@]}" PATH="$WORK/nodocker"
 assert "exchange-nodocker: passes" [ "$rc" = 0 ]
 assert "exchange-nodocker: saves the key" [ "$(cat "$WORK/state-exchange-nodocker-check/vars/exchanged_key")" = "$EX_KEY" ]
+
+# --- a prerelease build, from the App's builds route -------------------------------------
+# A fake GitHub OIDC endpoint, builds route and store. The route answers a file
+# $WORK/builds/<version>/<file> holds with a redirect to the store on another
+# host name, a version whose directory holds GONE with 410 and GONE's text, and
+# anything else with 404. Each request's Authorization goes to builds-requests.
+cat >"$WORK/fake-builds.py" <<'PY'
+import json, os, sys, http.server, socketserver, urllib.parse
+port, work = int(sys.argv[1]), sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def answer(self, status, body, headers=()):
+        self.send_response(status)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def record(self, what):
+        with open(work + "/builds-requests", "a") as f:
+            f.write("%s %s %s\n" % (what, self.headers.get("Authorization", "none"), self.path))
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/token":
+            with open(work + "/builds-oidc-request", "w") as f:
+                f.write(self.headers.get("Authorization", "") + "\n" + u.query + "\n")
+            return self.answer(200, json.dumps({"value": "pre-oidc-header.pre-oidc-claims.pre-oidc-signature"}).encode())
+        if u.path.startswith("/v1/dev-builds/"):
+            self.record("route")
+            version, _, name = u.path[len("/v1/dev-builds/"):].partition("/")
+            d = os.path.join(work, "builds", version)
+            if os.path.exists(os.path.join(d, "GONE")):
+                return self.answer(410, open(os.path.join(d, "GONE"), "rb").read())
+            if not os.path.isfile(os.path.join(d, name)):
+                return self.answer(404, ("rystic version %s does not exist" % version).encode())
+            return self.answer(302, b"", [("Location", "http://localhost:%d/store/%s/%s?sig=x" % (port, version, name))])
+        if u.path.startswith("/store/"):
+            self.record("store")
+            return self.answer(200, open(os.path.join(work, "builds", u.path[len("/store/"):]), "rb").read())
+        self.answer(404, b"")
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", port), H).serve_forever()
+PY
+BUILDS_PORT=$(free_port)
+python3 "$WORK/fake-builds.py" "$BUILDS_PORT" "$WORK" >/dev/null 2>&1 &
+BUILDS_PID=$!
+trap 'rm -rf "$WORK"; kill ${SERVER_PID:-} ${SHIPYARD_PID:-} ${EXCHANGE_PID:-} ${BUILDS_PID:-} 2>/dev/null' EXIT
+for _ in $(seq 50); do curl -fsS -o /dev/null "http://127.0.0.1:$BUILDS_PORT/token" 2>/dev/null && break; sleep 0.1; done
+PRE_OIDC=(ACTIONS_ID_TOKEN_REQUEST_URL="http://127.0.0.1:$BUILDS_PORT/token?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=pre-request-token-9012
+  RYSTIC_BUILDS_URL="http://127.0.0.1:$BUILDS_PORT/v1/dev-builds")
+PRE_JWT=pre-oidc-header.pre-oidc-claims.pre-oidc-signature
+PRE_COMMIT=24d20b7446ab0123456789abcdef0123456789ab
+sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'; }
+# build_publish VERSION SIMULATOR...: writes VERSION's CLI, an image file for
+# each simulator, and the manifest listing them with their sha256.
+build_publish() {
+  local v=$1 d=$WORK/builds/$1 sim files sims
+  shift
+  rm -rf "$d" && mkdir -p "$d/images"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "case \"\$*\" in" \
+    "  --version) echo 'rystic $v (${PRE_COMMIT:0:12})'; echo 'go1.26 linux/amd64' ;;" \
+    "  'version --json') echo '{\"ok\":true,\"data\":{\"cli\":{\"version\":\"$v\",\"commit\":\"$PRE_COMMIT\",\"date\":\"2026-11-22\"},\"twins\":[]}}' ;;" \
+    "  *) exec \"\$FAKE_PRE_RYSTIC\" \"\$@\" ;;" \
+    "esac" >"$d/rystic"
+  files=$(jq -n --arg sha "$(sha256_of "$d/rystic")" --argjson size "$(wc -c <"$d/rystic")" '[{name: "rystic", sha256: $sha, size: $size}]')
+  sims='[]'
+  for sim in "$@"; do
+    printf 'image of %s\n' "$sim" | gzip -n >"$d/images/$sim.tar.gz"
+    files=$(jq --arg n "images/$sim.tar.gz" --arg sha "$(sha256_of "$d/images/$sim.tar.gz")" '. + [{name: $n, sha256: $sha, size: 1}]' <<<"$files")
+    sims=$(jq --arg n "$sim" --arg i "rystic-dev/$sim:$v" --arg f "images/$sim.tar.gz" '. + [{name: $n, image: $i, file: $f}]' <<<"$sims")
+  done
+  jq -n --arg v "$v" --arg c "$PRE_COMMIT" --argjson files "$files" --argjson sims "$sims" \
+    '{version: $v, commit: $c, published: "2026-11-22T21:42:00Z", files: $files, simulators: $sims}' >"$d/manifest.json"
+}
+# A rystic compose whose config names a stripe and a resend simulator and an
+# app, recording every call; and a docker that records its calls.
+mkdir -p "$WORK/fakepre"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "$*" >>"$FAKE_OUT/rystic-args"' \
+  'case " $* " in' \
+  '  *" config --format json "*) cat "$FAKE_OUT/config.json" ;;' \
+  'esac' >"$WORK/fakepre/rystic"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$*" >>"$FAKE_OUT/docker-args"' \
+  '[ "$1 ${2:-}" != "load -i" ] || cp "$3" "$FAKE_OUT/loaded.tar.gz"' \
+  '[ -z "${FAKE_DOCKER_LOAD_EMPTY:-}" ] || [ "$1 ${2:-}" != "image inspect" ] || exit 1' >"$WORK/fakepre/docker"
+chmod +x "$WORK/fakepre/rystic" "$WORK/fakepre/docker"
+mkdir -p "$WORK/pre"
+cat >"$WORK/pre/config.json" <<'JSON'
+{"name": "p", "services": {
+  "pay": {"image": "registry.rystic.ai/stripe-twin:0.0.33", "labels": {"ai.rystic.product": "stripe-twin", "ai.rystic.service": "pay"}},
+  "pay-eu": {"image": "registry.rystic.ai/stripe-twin:0.0.31", "labels": {"ai.rystic.product": "stripe-twin", "ai.rystic.service": "pay-eu"}},
+  "mail": {"image": "registry.rystic.ai/resend-twin:0.0.9", "labels": {"ai.rystic.product": "resend-twin", "ai.rystic.service": "mail"}},
+  "web": {"image": "p-web", "build": {"context": "."}}}}
+JSON
+PRE_OUT=FAKE_OUT=$WORK/pre
+PRE_PATH=(PATH="$WORK/fakepre:$PATH" FAKE_PRE_RYSTIC="$WORK/fakepre/rystic" "$PRE_OUT")
+# pre_case NAME VERSION VAR=VALUE...: check, with rystic compose, then install.
+pre_case() {
+  local name=$1 v=$2
+  shift 2
+  rm -f "$WORK/builds-requests" "$WORK/builds-oidc-request" "$WORK/pre/"*args "$WORK/pre/loaded.tar.gz"
+  run_case "$name-check" "$T" "$APP" INPUT_RYSTIC_VERSION="$v"
+  STATE_OF=$name-check SUB='install' run_case "$name" "$@"
+}
+# route_auth WHERE: each request to the route or the store, its Authorization then its path.
+route_auth() { awk -v w="$1" '$1 == w { sub(/^[^ ]+ /, ""); print }' "$WORK/builds-requests" 2>/dev/null; }
+
+build_publish "$PRE_V" stripe mongo
+pre_case pre-install "$PRE_V" "${PRE_OIDC[@]}"
+PRE_STATE=$WORK/state-pre-install-check
+assert "pre-install: passes" [ "$rc" = 0 ]
+assert "pre-install: installs the build's CLI" cmp -s "$WORK/builds/$PRE_V/rystic" "$PRE_STATE/bin/rystic"
+assert "pre-install: executable" [ -x "$PRE_STATE/bin/rystic" ]
+assert "pre-install: the log shows its version and commit" grep -qF "rystic $PRE_V (24d20b7446ab)" <<<"$out"
+assert "pre-install: asks GitHub with the request token" grep -qx 'bearer pre-request-token-9012' "$WORK/builds-oidc-request"
+assert "pre-install: for the App's audience" grep -qiF 'audience=https%3A%2F%2Fapp.rystic.ai' "$WORK/builds-oidc-request"
+assert "pre-install: the manifest, then the CLI, from the route with the token" [ "$(route_auth route)" = "Bearer $PRE_JWT /v1/dev-builds/$PRE_V/manifest.json
+Bearer $PRE_JWT /v1/dev-builds/$PRE_V/rystic" ]
+assert "pre-install: the store gets no token" [ "$(route_auth store | awk '{ print $1 }' | sort -u)" = none ]
+assert "pre-install: masks the token" grep -qx "::add-mask::$PRE_JWT" <<<"$out"
+never_echoes "pre-install: OIDC token" "$PRE_JWT"
+never_echoes "pre-install: request token" pre-request-token-9012
+assert "pre-install: saves the CLI's version and commit for post" jq -e --arg v "$PRE_V" --arg c "$PRE_COMMIT" '. == {version: $v, commit: $c}' "$PRE_STATE/vars/cli"
+
+build_publish 0.0.0-dev.202611010000.g000000000000
+pre_case pre-unknown 0.0.0-dev.202611222142.gffffffffffff "${PRE_OIDC[@]}"
+assert "pre-unknown: fails" [ "$rc" != 0 ]
+assert "pre-unknown: says the version does not exist, as for any version" grep -qxF '::error title=rystic-action::rystic version 0.0.0-dev.202611222142.gffffffffffff does not exist' <<<"$out"
+assert "pre-unknown: installs nothing" [ ! -e "$WORK/state-pre-unknown-check/bin/rystic" ]
+build_publish 0.0.0-dev.202611010000.g111111111111
+printf 'dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04' >"$WORK/builds/0.0.0-dev.202611010000.g111111111111/GONE"
+pre_case pre-expired 0.0.0-dev.202611010000.g111111111111 "${PRE_OIDC[@]}"
+assert "pre-expired: fails with the App's message" grep -qxF '::error title=rystic-action::dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04' <<<"$out"
+printf '{"error":"dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04"}' >"$WORK/builds/0.0.0-dev.202611010000.g111111111111/GONE"
+pre_case pre-expired-json 0.0.0-dev.202611010000.g111111111111 "${PRE_OIDC[@]}"
+assert "pre-expired-json: fails with the App's message" grep -qxF '::error title=rystic-action::dev build 0.0.0-dev.202611010000.g111111111111 expired on 2026-11-04' <<<"$out"
+pre_case pre-no-oidc "$PRE_V" RYSTIC_BUILDS_URL="http://127.0.0.1:$BUILDS_PORT/v1/dev-builds"
+assert "pre-no-oidc: fails" [ "$rc" != 0 ]
+assert "pre-no-oidc: says what to grant" grep -qF 'permissions: id-token: write' <<<"$out"
+assert "pre-no-oidc: asks the route nothing" [ ! -e "$WORK/builds-requests" ]
+pre_case pre-unreachable "$PRE_V" "${PRE_OIDC[@]}" RYSTIC_BUILDS_URL="http://127.0.0.1:$CLOSED/v1/dev-builds"
+assert "pre-unreachable: fails" [ "$rc" != 0 ]
+assert "pre-unreachable: says it could not reach the route" grep -qF "could not reach http://127.0.0.1:$CLOSED/v1/dev-builds" <<<"$out"
+# A CLI that is not the one the manifest lists is never installed.
+cp -R "$WORK/builds/$PRE_V" "$WORK/builds/0.0.0-dev.202611222142.g222222222222"
+jq '.version = "0.0.0-dev.202611222142.g222222222222"' "$WORK/builds/$PRE_V/manifest.json" >"$WORK/builds/0.0.0-dev.202611222142.g222222222222/manifest.json"
+echo tampered >>"$WORK/builds/0.0.0-dev.202611222142.g222222222222/rystic"
+pre_case pre-bad-sha 0.0.0-dev.202611222142.g222222222222 "${PRE_OIDC[@]}"
+assert "pre-bad-sha: fails" [ "$rc" != 0 ]
+assert "pre-bad-sha: says it does not match" grep -qF 'does not match the sha256' <<<"$out"
+assert "pre-bad-sha: installs nothing" [ ! -e "$WORK/state-pre-bad-sha-check/bin/rystic" ]
+# A manifest for another version is refused.
+jq '.version = "0.0.0-dev.202611222142.g333333333333"' "$WORK/builds/$PRE_V/manifest.json" >"$WORK/m.json"
+mkdir -p "$WORK/builds/0.0.0-dev.202611222142.g444444444444" && cp "$WORK/m.json" "$WORK/builds/0.0.0-dev.202611222142.g444444444444/manifest.json"
+pre_case pre-wrong-manifest 0.0.0-dev.202611222142.g444444444444 "${PRE_OIDC[@]}"
+assert "pre-wrong-manifest: fails" grep -qF 'manifest' <<<"$out"
+assert "pre-wrong-manifest: installs nothing" [ ! -e "$WORK/state-pre-wrong-manifest-check/bin/rystic" ]
+
+# up loads each simulator image the build lists that the stack runs, tagged
+# as the image rystic compose starts, then starts the stack by tag.
+STATE_OF=pre-install-check SUB='up' run_case pre-up "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}"
+assert "pre-up: passes" [ "$rc" = 0 ]
+assert "pre-up: reads the images rystic compose starts, by tag" grep -qx 'compose --frozen --no-digest config --format json' "$WORK/pre/rystic-args"
+assert "pre-up: starts the stack by tag" grep -qx 'compose --frozen --no-digest up -d --build --wait-timeout 5' "$WORK/pre/rystic-args"
+assert "pre-up: config before up" [ "$(head -n 1 "$WORK/pre/rystic-args")" = 'compose --frozen --no-digest config --format json' ]
+assert "pre-up: loads the stripe image" cmp -s "$WORK/builds/$PRE_V/images/stripe.tar.gz" "$WORK/pre/loaded.tar.gz"
+assert "pre-up: tags it as each stripe service's image" bash -c 'grep -qx "tag rystic-dev/stripe:$2 registry.rystic.ai/stripe-twin:0.0.33" "$1" &&
+  grep -qx "tag rystic-dev/stripe:$2 registry.rystic.ai/stripe-twin:0.0.31" "$1"' _ "$WORK/pre/docker-args" "$PRE_V"
+assert "pre-up: loads one image" [ "$(grep -c '^load ' "$WORK/pre/docker-args")" = 1 ]
+assert "pre-up: fetches no image the stack does not run" bash -c '! grep -q mongo "$1"' _ "$WORK/builds-requests"
+assert "pre-up: the store gets no token" [ "$(route_auth store | awk '{ print $1 }' | sort -u)" = none ]
+assert "pre-up: says what it loaded" grep -qF "registry.rystic.ai/stripe-twin:0.0.33" <<<"$out"
+never_echoes "pre-up: OIDC token" "$PRE_JWT"
+# An image file that does not match the manifest is never loaded.
+cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-bad-check"
+echo tampered | gzip -n >>"$WORK/builds/$PRE_V/images/stripe.tar.gz"
+rm -f "$WORK/pre/"*args
+STATE_OF=pre-up-bad-check SUB='up' run_case pre-up-bad "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}"
+assert "pre-up-bad: fails" [ "$rc" != 0 ]
+assert "pre-up-bad: says it does not match" grep -qF 'does not match the sha256' <<<"$out"
+assert "pre-up-bad: loads nothing" bash -c '! grep -q "^load" "$1" 2>/dev/null' _ "$WORK/pre/docker-args"
+assert "pre-up-bad: starts nothing" bash -c '! grep -q " up " "$1"' _ "$WORK/pre/rystic-args"
+build_publish "$PRE_V" stripe mongo
+# An image file that loads no image of the manifest's tag fails the step.
+rm -f "$WORK/pre/"*args
+STATE_OF=pre-up-bad-check SUB='up' run_case pre-up-empty "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}" FAKE_DOCKER_LOAD_EMPTY=1
+assert "pre-up-empty: fails" [ "$rc" != 0 ]
+assert "pre-up-empty: names the image it lacks" grep -qF "rystic-dev/stripe:$PRE_V" <<<"$out"
+assert "pre-up-empty: starts nothing" bash -c '! grep -q " up " "$1"' _ "$WORK/pre/rystic-args"
+# A build that lists no simulator the stack runs still starts it by tag.
+jq '.simulators |= map(select(.name != "stripe"))' "$PRE_STATE/prerelease/manifest.json" >"$WORK/state-pre-up-bad-check/prerelease/manifest.json"
+rm -f "$WORK/pre/"*args "$WORK/builds-requests"
+STATE_OF=pre-up-bad-check SUB='up' run_case pre-up-none "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}"
+assert "pre-up-none: passes" [ "$rc" = 0 ]
+assert "pre-up-none: loads nothing" bash -c '! grep -q "^load" "$1" 2>/dev/null' _ "$WORK/pre/docker-args"
+assert "pre-up-none: starts the stack by tag" grep -qx 'compose --frozen --no-digest up -d --build --wait-timeout 5' "$WORK/pre/rystic-args"
+# A release's up is as before: no config call, digests pinned.
+run_case pre-release-check "$T" "$APP"
+rm -f "$WORK/pre/"*args
+STATE_OF=pre-release-check SUB='up' run_case pre-up-release "$T" "${PRE_PATH[@]}"
+assert "pre-up-release: passes" [ "$rc" = 0 ]
+assert "pre-up-release: runs only rystic compose --frozen up" [ "$(cat "$WORK/pre/rystic-args")" = 'compose --frozen up -d --build --wait-timeout 5' ]
+
+# post sends the CLI's version and commit install saved, and nothing when it saved none.
+cp "$PRE_STATE/vars/cli" "$WORK/state-post-check/vars/cli"
+post_case post-cli 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-cli: sends the CLI's version and commit" jq -e --arg v "$PRE_V" --arg c "$PRE_COMMIT" '.cli == {version: $v, commit: $c}' "$WORK/shipyard-body"
+rm -f "$WORK/state-post-check/vars/cli"
+post_case post-no-cli 200 '{"check_run_url":"u"}' "${OIDC[@]}"
+assert "post-no-cli: sends no cli" jq -e 'has("cli") | not' "$WORK/shipyard-body"
 
 # --- the test command ---------------------------------------------------------------
 SUB='test' expect_ok run-passes INPUT_RUN='test "$PWD" = "$WORK_DIR"' WORK_DIR="$WORK"
