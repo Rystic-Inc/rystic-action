@@ -446,6 +446,29 @@ report_case report-no-count rystic-compose-up-state '{"schema":1,"simulators":[]
 assert "report-no-count: passes" [ "$rc" = 0 ]
 assert "report-no-count: writes the outcome into .rystic/results.json" jq -e '.outcome == "passed" and .gateway.tallied == false' "$WORK/app/.rystic/results.json"
 
+# The install step's time joins the CLI's timings, in seconds to a tenth; a value that is no count of milliseconds is left out.
+VARS=$WORK/state-rystic-compose-up-state/vars
+printf 6140 >"$VARS/install_ms"
+report_case report-timings rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"timings":{"up_seconds":95}}' "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-timings: passes" [ "$rc" = 0 ]
+assert "report-timings: adds install_seconds beside the CLI's" jq -e '.timings == {"up_seconds":95,"install_seconds":6.1}' "$RESULTS_OUT"
+assert "report-timings: writes it into .rystic/results.json too" jq -e '.timings.install_seconds == 6.1' "$WORK/app/.rystic/results.json"
+report_case report-timings-none rystic-compose-up-state - "${OK_STEPS[@]}" OUTCOME_RUN=failure
+assert "report-timings-none: times the install with no CLI file" jq -e '.timings == {"install_seconds":6.1}' "$RESULTS_OUT"
+report_case report-timings-odd rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"timings":"x"}' "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-timings-odd: leaves timings it cannot read as they are" jq -e '.timings == "x" and .outcome == "passed"' "$RESULTS_OUT"
+report_case report-timings-null rystic-compose-up-state '{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"timings":null}' "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-timings-null: times the install over null timings" jq -e '.timings == {"install_seconds":6.1}' "$RESULTS_OUT"
+# An install that did not run this time keeps an earlier run's time out.
+report_case report-timings-stale rystic-compose-up-state "$CLI_RESULTS" OUTCOME_INSTALL=skipped OUTCOME_LOGIN=skipped OUTCOME_UP=skipped OUTCOME_START=skipped OUTCOME_RUN=skipped
+assert "report-timings-stale: adds no install time" jq -e 'has("timings") | not' "$RESULTS_OUT"
+printf 'soon' >"$VARS/install_ms"
+report_case report-timings-bad rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-timings-bad: adds no install time" jq -e 'has("timings") | not' "$RESULTS_OUT"
+rm -f "$VARS/install_ms"
+report_case report-timings-missing rystic-compose-up-state "$CLI_RESULTS" "${OK_STEPS[@]}" OUTCOME_RUN=success
+assert "report-timings-missing: adds no install time" jq -e 'has("timings") | not' "$RESULTS_OUT"
+
 # The app's tests and the scenarios are two results, and each failing scenario is named with its label.
 LABELED='{"schema":1,"simulators":[],"gateway":{"tallied":false,"refused_hosts":[]},"app_tests":{"status":"pass","exit_code":0},"scenarios":{"results":[{"name":"refund","status":"pass"},{"name":"checkout","status":"fail","reason":"test.sh exited 1","label":"rystic_issue"},{"name":"payout","status":"fail","label":"flaky"},{"name":"invoice","status":"fail","label":null},{"name":"a|b","status":"fail","label":null},{"name":"tax","status":"blocked"}]}}'
 report_case report-labels rystic-compose-up-state "$LABELED" "${OK_STEPS[@]}" OUTCOME_RUN=failure
@@ -1366,6 +1389,7 @@ build_publish "$PRE_V" stripe mongo
 pre_case pre-install "$PRE_V" "${PRE_OIDC[@]}"
 PRE_STATE=$WORK/state-pre-install-check
 assert "pre-install: passes" [ "$rc" = 0 ]
+assert "pre-install: saves how long the install took" grep -qE '^[0-9]+$' "$PRE_STATE/vars/install_ms"
 assert "pre-install: installs the build's CLI" cmp -s "$WORK/builds/$PRE_V/rystic" "$PRE_STATE/bin/rystic"
 assert "pre-install: executable" [ -x "$PRE_STATE/bin/rystic" ]
 assert "pre-install: the log shows its version and commit" grep -qF "rystic $PRE_V (24d20b7446ab)" <<<"$out"

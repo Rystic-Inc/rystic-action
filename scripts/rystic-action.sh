@@ -9,8 +9,9 @@
 #   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
 #             image preinstalls that no stack uses, in the background; up
 #             waits for it before it builds
-#   install   installs the rystic CLI at rystic-version and puts it on PATH; a
-#             prerelease build comes from BUILDS_URL over the job's OIDC token
+#   install   installs the rystic CLI at rystic-version and puts it on PATH,
+#             timing itself; a prerelease build comes from BUILDS_URL over the
+#             job's OIDC token
 #   login     with no credential set, trades the job's OIDC token for a key;
 #             then logs Docker in to registry.rystic.ai with the credential
 #   up        starts the stack: the stack-file's simulators (rystic up), the
@@ -422,7 +423,8 @@ disk_wait() {
 }
 
 cmd_install() {
-  local version
+  local version began
+  began=$(now_ms)
   version=$(input RYSTIC_VERSION)
   version=${version:-latest}
   mkdir -p "$BIN"
@@ -438,6 +440,16 @@ cmd_install() {
   fi
   save_cli
   [ -z "${GITHUB_PATH:-}" ] || echo "$BIN" >>"$GITHUB_PATH"
+  state_set install_ms $(($(now_ms) - began))
+}
+
+# now_ms: the time in milliseconds, or in whole seconds' worth where date
+# cannot print nanoseconds.
+now_ms() {
+  local ms
+  ms=$(date +%s%3N)
+  [[ $ms =~ ^[0-9]+$ ]] || ms=$(($(date +%s) * 1000))
+  printf '%s' "$ms"
 }
 
 # save_cli: saves the installed CLI's version and commit for post, or nothing.
@@ -1078,11 +1090,11 @@ cmd_down() {
 
 # cmd_report: the outcome (passed, failed or cancelled) and the first step of
 # install, login, up, start and run that did not succeed, from OUTCOME_<STEP>.
-# It adds both to the results rystic compose wrote in this run, or to empty
-# ones, and writes them to $STATE/results.json, the step outputs and the job
-# summary.
+# It adds both, and the install's seconds under timings, to the results
+# rystic compose wrote in this run, or to empty ones, and writes them to
+# $STATE/results.json, the step outputs and the job summary.
 cmd_report() {
-  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$STATE/results.json
+  local outcome=passed failing='' pair mode cli='' results='' fresh='' out=$STATE/results.json install_ms
   for pair in "install:${OUTCOME_INSTALL:-}" "login:${OUTCOME_LOGIN:-}" "up:${OUTCOME_UP:-}" "start:${OUTCOME_START:-}" "run:${OUTCOME_RUN:-}"; do
     [ "${pair#*:}" != success ] || continue
     failing=${pair%%:*}
@@ -1105,7 +1117,11 @@ cmd_report() {
     fi
   fi
   results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
-  jq --arg o "$outcome" --arg s "$failing" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}' <<<"$results" >"$out"
+  install_ms=''
+  [ "${OUTCOME_INSTALL:-}" != success ] || install_ms=$(state_get install_ms)
+  [[ $install_ms =~ ^[0-9]+$ ]] || install_ms=''
+  jq --arg o "$outcome" --arg s "$failing" --arg ms "$install_ms" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}
+    | if $ms == "" or ((.timings | type) as $t | $t != "object" and $t != "null") then . else .timings.install_seconds = (($ms | tonumber) / 100 | round) / 10 end' <<<"$results" >"$out"
   # Each teardown replaces the file whole, so the outcome joins this run's counts only.
   if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
     echo "::warning title=rystic-action::the outcome could not be added to $cli"
