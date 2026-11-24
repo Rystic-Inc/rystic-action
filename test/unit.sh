@@ -821,6 +821,7 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(n)
         with open(work + "/shipyard-body", "wb") as f: f.write(data)
+        with open(work + "/shipyard-path", "w") as f: f.write(self.path)
         with open(work + "/shipyard-auth", "w") as f: f.write(self.headers.get("Authorization", ""))
         status = int(open(work + "/shipyard-status").read())
         body = open(work + "/shipyard-answer", "rb").read()
@@ -933,6 +934,39 @@ assert "post-escaped: the upload is under 1 MiB" [ "$(wc -c <"$WORK/shipyard-bod
 assert "post-escaped: keeps the verdict" jq -e '.outcome == "failed" and .results == null' "$WORK/shipyard-body"
 cp "$WORK/results.keep" "$WORK/state-post-check/results.json"
 test_log <"$WORK/post-test.log"
+
+# started tells Shipyard the run began, so its check shows in progress.
+# started goes to the App that RYSTIC_RESULTS_URL names, which OIDC points at the fake.
+started_case() {
+  local name=$1 status=$2 answer=$3 of=$4
+  shift 4
+  printf '%s' "$status" >"$WORK/shipyard-status"
+  printf '%s' "$answer" >"$WORK/shipyard-answer"
+  rm -f "$WORK/shipyard-body" "$WORK/shipyard-auth" "$WORK/shipyard-path" "$WORK/oidc-request"
+  SUB='started' STATE_OF=$of run_case "$name" "$@"
+}
+started_case started-ok 200 '{"check_run_url":"https://github.com/acme/web/runs/7"}' post-check "${OIDC[@]}"
+assert "started-ok: passes" [ "$rc" = 0 ]
+assert "started-ok: calls the started route" [ "$(cat "$WORK/shipyard-path")" = /v1/runs/started ]
+assert "started-ok: for Shipyard's audience" grep -qiF 'audience=https%3A%2F%2Fapp.rystic.ai' "$WORK/oidc-request"
+assert "started-ok: sends the OIDC token" [ "$(cat "$WORK/shipyard-auth")" = 'Bearer oidc-header.oidc-claims.oidc-signature' ]
+assert "started-ok: sends no body" [ ! -s "$WORK/shipyard-body" ]
+assert "started-ok: names the check" grep -qF 'https://github.com/acme/web/runs/7' <<<"$out"
+assert "started-ok: masks the OIDC token" grep -qx '::add-mask::oidc-header.oidc-claims.oidc-signature' <<<"$out"
+never_echoes "started-ok: OIDC token" 'oidc-header.oidc-claims.oidc-signature'
+started_case started-refused 403 '{"error":"Shipyard is not installed on acme/web"}' post-check "${OIDC[@]}"
+assert "started-refused: never fails the run" [ "$rc" = 0 ]
+assert "started-refused: says why, as a notice" grep -qF '::notice title=rystic-action::Shipyard did not take the start of the run (HTTP 403): Shipyard is not installed on acme/web' <<<"$out"
+# An App that does not take starts yet answers 404 with no JSON.
+started_case started-unknown 404 '404 page not found' post-check "${OIDC[@]}"
+assert "started-unknown: never fails the run" [ "$rc" = 0 ]
+assert "started-unknown: says the check comes with the results" grep -qF '::notice title=rystic-action::Shipyard does not show runs in progress yet, so its check appears once the results are in' <<<"$out"
+started_case started-unreachable 200 '{}' post-check "${OIDC[@]}" RYSTIC_RESULTS_URL="http://127.0.0.1:$CLOSED/v1/results"
+assert "started-unreachable: never fails the run" bash -c '[ "$1" = 0 ] && grep -qF "::notice title=rystic-action::Shipyard did not take the start" <<<"$2"' _ "$rc" "$out"
+started_case started-no-permission 200 '{}' post-check
+assert "started-no-permission: sends nothing and passes, leaving the warning to post" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ] && [ -z "$3" ]' _ "$rc" "$WORK/shipyard-path" "$out"
+started_case started-off 200 '{}' post-off-check "${OIDC[@]}"
+assert "started-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ] && [ ! -e "$3" ]' _ "$rc" "$out" "$WORK/shipyard-path"
 
 SUB='post' STATE_OF=post-off-check run_case post-off "${OIDC[@]}"
 assert "post-off: does nothing without post-results" bash -c '[ "$1" = 0 ] && [ -z "$2" ]' _ "$rc" "$out"
