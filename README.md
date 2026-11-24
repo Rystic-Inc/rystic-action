@@ -144,6 +144,7 @@ After teardown the action writes `results.json`, uploads it as the artifact `<lo
 ```
 
 - `simulators` and `gateway` are what `rystic compose down` counted through the stack's gateway: each simulator's calls, server errors (`errors`), calls no operation matched (`unmatched`) and calls it doesn't support yet (`unsupported`), and each vendor host the gateway refused, with the `rystic compose add` names of the simulators to add. With `rystic compose`, the action also adds `outcome` and `failing_step` to the `.rystic/results.json` that teardown wrote.
+- `timings` is each step's seconds: the CLI's `up_seconds`, `up_images_seconds`, `up_wait_seconds` and `scenarios_seconds`, which a newer CLI writes, and the action's own `install_seconds`.
 - With a `stack-file` or a `compose-file`, or when the gateway kept no count, `simulators` is empty and `gateway.tallied` is `false`: no count was made, which is not a count of zero.
 - With `rystic compose scenarios`, `app_tests` holds your app's own test result and `scenarios.results` each scenario's. The job summary then shows both results, and names each failing scenario with what the simulator run found: a Rystic issue, flaky or failed.
 - A reader ignores keys it does not know, and refuses another `schema`.
