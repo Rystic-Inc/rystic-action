@@ -1111,10 +1111,11 @@ cmd_report() {
     fi
   fi
   results=${results:-'{"schema":1,"simulators":[],"gateway":{"tallied":false}}'}
-  install_ms=$(state_get install_ms)
+  install_ms=''
+  [ "${OUTCOME_INSTALL:-}" != success ] || install_ms=$(state_get install_ms)
   [[ $install_ms =~ ^[0-9]+$ ]] || install_ms=''
   jq --arg o "$outcome" --arg s "$failing" --arg ms "$install_ms" '. + {outcome: $o, failing_step: (if $s == "" then null else $s end)}
-    | if $ms == "" or (.timings | type | IN("object", "null") | not) then . else .timings.install_seconds = (($ms | tonumber) / 100 | round) / 10 end' <<<"$results" >"$out"
+    | if $ms == "" or ((.timings | type) as $t | $t != "object" and $t != "null") then . else .timings.install_seconds = (($ms | tonumber) / 100 | round) / 10 end' <<<"$results" >"$out"
   # Each teardown replaces the file whole, so the outcome joins this run's counts only.
   if [ -n "$fresh" ] && ! { cp "$out" "$cli.tmp" && mv "$cli.tmp" "$cli"; }; then
     echo "::warning title=rystic-action::the outcome could not be added to $cli"
