@@ -93,7 +93,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 |---|---|---|---|
 | `token` | no | | Your Rystic API key (`rys_…`). Pass it from a secret. Set this or `license`, or neither to [use the Shipyard GitHub App](#no-secret-the-shipyard-github-app). |
 | `license` | no | | Your Rystic license: the license file's JSON, or its base64. Pass it from a secret. Set this or `token`, or neither to [use the Shipyard GitHub App](#no-secret-the-shipyard-github-app). |
-| `rystic-version` | no | `0.0.97` | The `rystic` CLI to install: a version such as `0.0.97`, or `latest`. `rystic compose` needs 0.0.45 or newer, and `rystic compose --frozen run` in `run` needs 0.0.46. |
+| `rystic-version` | no | `0.0.108` | The `rystic` CLI to install: a version such as `0.0.108`, or `latest`. `rystic compose` needs 0.0.45 or newer, and `rystic compose --frozen run` in `run` needs 0.0.46. |
 | `stack-file` | no | | A `rystic.yaml` to start with `rystic up`. Its simulators run on the runner, at the ports the file names. With neither this nor `compose-file`, the action runs `rystic compose` with the `rystic.yaml` in `working-directory`. |
 | `compose-file` | no | | A Compose file to start with `docker compose up --wait --build`, such as one `rystic export compose` wrote. The action sets `RYSTIC_TOKEN` or `RYSTIC_LICENSE` for the file to pass on; with a `token`, give each simulator `RYSTIC_TOKEN: ${RYSTIC_TOKEN}`. Set this or `stack-file`, not both. |
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
