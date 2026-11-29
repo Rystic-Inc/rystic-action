@@ -15,9 +15,9 @@ inputs:
     required: false
     default: ''
   rystic-version:
-    description: The rystic CLI version to install, such as 0.0.97, or latest.
+    description: The rystic CLI version to install, such as 0.0.105, or latest.
     required: false
-    default: 0.0.97
+    default: 0.0.105
   stack-file:
     description: A rystic.yaml stack file to start with `rystic up`. With neither this nor compose-file, the action runs `rystic compose --frozen up` with the working directory's rystic.yaml.
     required: false
