@@ -82,6 +82,7 @@ FREE_DISK_DIRS='/usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.gh
 # deletion ends in about one.
 FREE_DISK_UP_WAIT=600
 FREE_DISK_FLOOR_GB=${RYSTIC_FREE_DISK_FLOOR_GB:-10}
+[[ $FREE_DISK_FLOOR_GB =~ ^[0-9]+$ ]] || FREE_DISK_FLOOR_GB=10
 # What the cache step saves of the job's environment for up: the token and
 # URLs of GitHub's cache service, which the app's image build reads.
 BUILD_CACHE_VARS="ACTIONS_RUNTIME_TOKEN ACTIONS_RESULTS_URL ACTIONS_CACHE_URL ACTIONS_CACHE_SERVICE_V2"
@@ -701,6 +702,7 @@ exchange_key() {
 
 cmd_up() {
   local file project timeout secret rc=0
+  build_cache_take
   disk_wait "$FREE_DISK_UP_WAIT" "$FREE_DISK_FLOOR_GB" || rc=$?
   case $rc in
     1) note "the disk clean-up is still running after ${FREE_DISK_UP_WAIT}s: building anyway" ;;
@@ -769,18 +771,26 @@ cmd_up_rystic_compose() {
   fi
 }
 
-# build_cache_env: on a GitHub-hosted runner, exports what the cache step
-# saved, so the overlay gives the app's image build the cache; elsewhere the
-# build has none. The file goes once read: start and run never get the token.
-build_cache_env() {
-  local f=$STATE/vars/build_cache_env k v
+# build_cache_take: what the cache step saved, into BUILD_CACHE_LINES on a
+# GitHub-hosted runner, the file deleted in every mode, so start and run
+# never read the token.
+BUILD_CACHE_LINES=''
+build_cache_take() {
+  local f=$STATE/vars/build_cache_env
   [ -f "$f" ] || return 0
-  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
-    while IFS='=' read -r k v; do
-      [[ " $BUILD_CACHE_VARS " == *" $k "* && -n $v ]] && export "$k=$v"
-    done <"$f"
-  fi
+  [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || BUILD_CACHE_LINES=$(cat "$f")
   rm -f "$f"
+}
+
+# build_cache_env: exports the allowed names of BUILD_CACHE_LINES, so the
+# overlay gives the app's image build the cache; without them it has none.
+build_cache_env() {
+  local line k v
+  while IFS= read -r line; do
+    k=${line%%=*} v=${line#*=}
+    [[ $line == *=* && " $BUILD_CACHE_VARS " == *" $k "* && -n $v ]] && export "$k=$v"
+  done <<<"$BUILD_CACHE_LINES"
+  return 0
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.

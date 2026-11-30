@@ -314,11 +314,11 @@ assert "rystic-compose-up: the overlay is there" [ -f "$WORK/app/.rystic/docker-
 assert "rystic-compose-up: no build cache without the cache step" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
 # The cache step's token and URLs reach rystic compose up on a hosted runner alone, and nothing else in the file does.
 CACHE_ENV=$WORK/state-rystic-compose-up-state/vars/build_cache_env
-printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ OTHER_VAR=x >"$CACHE_ENV"
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/?a= OTHER_VAR=x >"$CACHE_ENV"
 rm -f "$WORK/rc/"*
 STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-cache "$T" "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=github-hosted
 assert "rystic-compose-up-cache: passes" [ "$rc" = 0 ]
-assert "rystic-compose-up-cache: up gets the cache's token and URL, nothing else" grep -qx 'cache=tok url=https://results.example/ other=unset' "$WORK/rc/rystic-cache-env"
+assert "rystic-compose-up-cache: up gets the cache's token and URL, nothing else" grep -qxF 'cache=tok url=https://results.example/?a= other=unset' "$WORK/rc/rystic-cache-env"
 assert "rystic-compose-up-cache: the file goes once read" [ ! -e "$CACHE_ENV" ]
 printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ >"$CACHE_ENV"
 rm -f "$WORK/rc/"*
@@ -326,6 +326,19 @@ STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-self-hosted
 assert "rystic-compose-up-self-hosted: passes" [ "$rc" = 0 ]
 assert "rystic-compose-up-self-hosted: builds with no cache" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
 assert "rystic-compose-up-self-hosted: the file goes" [ ! -e "$CACHE_ENV" ]
+# A stack-file or compose-file up builds with no cache, and still deletes the file.
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$WORK/state-login-token-state/vars/build_cache_env"
+STATE_OF=login-token-state SUB='up' run_case up-stack-cache-file INPUT_TOKEN="$FAKE_TOKEN" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" RUNNER_ENVIRONMENT=github-hosted
+assert "up-stack-cache-file: passes" [ "$rc" = 0 ]
+assert "up-stack-cache-file: the file goes" [ ! -e "$WORK/state-login-token-state/vars/build_cache_env" ]
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$WORK/state-compose-only/vars/build_cache_env"
+STATE_OF=compose-only SUB='up' run_case up-compose-cache-file INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" RUNNER_ENVIRONMENT=github-hosted
+assert "up-compose-cache-file: passes" [ "$rc" = 0 ]
+assert "up-compose-cache-file: the file goes" [ ! -e "$WORK/state-compose-only/vars/build_cache_env" ]
+# down deletes a file up never read.
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$CACHE_ENV"
+SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down-cache-file "$FC" "$RC_OUT"
+assert "rystic-compose-down-cache-file: the file goes" [ ! -e "$CACHE_ENV" ]
 rm -f "$WORK/rc/"*
 SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-logs "$FC" "$RC_OUT"
 assert "rystic-compose-logs: passes" [ "$rc" = 0 ]
@@ -1697,6 +1710,8 @@ assert "disk-floor-short: passes" [ "$rc" = 0 ]
 assert "disk-floor-short: waits for the deletion" gone usr/local/lib/android
 assert "disk-floor-short: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
 assert "disk-floor-short: marks it finished" grep -qx finished "$WORK/state-disk-floor/vars/disk"
+STATE_OF=disk-floor SUB=up run_case disk-floor-not-a-number "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=7.5
+assert "disk-floor-not-a-number: passes, at the default floor" [ "$rc" = 0 ]
 
 echo
 if [ "$failures" -gt 0 ]; then
