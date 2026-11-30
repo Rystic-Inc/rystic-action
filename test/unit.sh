@@ -1699,6 +1699,9 @@ assert "disk-slow: the deletion finishes in the background" gone usr/local/lib/a
 mkdir -p "$WORK/fakeup"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "{\"data\":{\"project\":\"p\",\"instances\":[]}}"' >"$WORK/fakeup/rystic"
 chmod +x "$WORK/fakeup/rystic"
+# A df that says 9 GB are free, so the floor cases hold on any machine.
+printf '%s\n' '#!/bin/sh' 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' 'echo "/dev/x 100000000 90562816 9437184 91% /"' >"$WORK/fakeup/df"
+chmod +x "$WORK/fakeup/df"
 printf '#!/bin/sh\n[ "$1" = true ] || sleep 4\nexec "$@"\n' >"$WORK/slower-sudo" && chmod +x "$WORK/slower-sudo"
 expect_ok disk-floor "$L" "$STACK"
 disk_tree
@@ -1709,7 +1712,7 @@ assert "disk-floor-room: passes" [ "$rc" = 0 ]
 assert "disk-floor-room: builds without waiting" [ $((SECONDS - start)) -lt 3 ]
 assert "disk-floor-room: says the clean-up goes on" grep -qF 'building while the disk clean-up finishes' <<<"$out"
 assert "disk-floor-room: leaves the deletion pending" grep -qx pending "$WORK/state-disk-floor/vars/disk"
-STATE_OF=disk-floor SUB=up run_case disk-floor-short "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=1000000000
+STATE_OF=disk-floor SUB=up run_case disk-floor-short "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=999999
 assert "disk-floor-short: passes" [ "$rc" = 0 ]
 assert "disk-floor-short: waits for the deletion" gone usr/local/lib/android
 assert "disk-floor-short: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
@@ -1720,7 +1723,8 @@ for floor in 7.5 99999999999999; do
   STATE_OF=disk-floor SUB=disk run_case "disk-floor-$floor-disk" "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slower-sudo"
   STATE_OF=disk-floor SUB=up run_case "disk-floor-$floor" "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=$floor
   assert "disk-floor-$floor: passes" [ "$rc" = 0 ]
-  assert "disk-floor-$floor: at the 10 GB floor" grep -qE '10 GB or more|free disk after' <<<"$out"
+  assert "disk-floor-$floor: waits at the 10 GB floor, above the 9 GB free" grep -qE '^rystic-action: free disk after:' <<<"$out"
+  assert "disk-floor-$floor: never builds early" bash -c '! grep -q "GB or more" <<<"$1"' _ "$out"
   disk_settled disk-floor
 done
 # A leading zero reads as base 10.
@@ -1728,7 +1732,7 @@ disk_tree
 STATE_OF=disk-floor SUB=disk run_case disk-floor-08-disk "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slower-sudo"
 STATE_OF=disk-floor SUB=up run_case disk-floor-08 "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=08
 assert "disk-floor-08: passes" [ "$rc" = 0 ]
-assert "disk-floor-08: at an 8 GB floor" grep -qE ', 8 GB or more|free disk after' <<<"$out"
+assert "disk-floor-08: builds at an 8 GB floor, under the 9 GB free" grep -qF ', 8 GB or more: building' <<<"$out"
 disk_settled disk-floor
 
 echo
