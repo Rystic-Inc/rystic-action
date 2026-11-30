@@ -82,7 +82,7 @@ FREE_DISK_DIRS='/usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.gh
 # deletion ends in about one.
 FREE_DISK_UP_WAIT=600
 FREE_DISK_FLOOR_GB=${RYSTIC_FREE_DISK_FLOOR_GB:-10}
-[[ $FREE_DISK_FLOOR_GB =~ ^[0-9]+$ ]] || FREE_DISK_FLOOR_GB=10
+if [[ $FREE_DISK_FLOOR_GB =~ ^[0-9]{1,6}$ ]]; then FREE_DISK_FLOOR_GB=$((10#$FREE_DISK_FLOOR_GB)); else FREE_DISK_FLOOR_GB=10; fi
 # What the cache step saves of the job's environment for up: the token and
 # URLs of GitHub's cache service, which the app's image build reads.
 BUILD_CACHE_VARS="ACTIONS_RUNTIME_TOKEN ACTIONS_RESULTS_URL ACTIONS_CACHE_URL ACTIONS_CACHE_SERVICE_V2"
@@ -774,6 +774,7 @@ cmd_up_rystic_compose() {
 # build_cache_take: what the cache step saved, into BUILD_CACHE_LINES on a
 # GitHub-hosted runner, the file deleted in every mode, so start and run
 # never read the token.
+unset BUILD_CACHE_LINES
 BUILD_CACHE_LINES=''
 build_cache_take() {
   local f=$STATE/vars/build_cache_env

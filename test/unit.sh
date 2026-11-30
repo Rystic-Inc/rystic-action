@@ -327,10 +327,14 @@ assert "rystic-compose-up-self-hosted: passes" [ "$rc" = 0 ]
 assert "rystic-compose-up-self-hosted: builds with no cache" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
 assert "rystic-compose-up-self-hosted: the file goes" [ ! -e "$CACHE_ENV" ]
 # A stack-file or compose-file up builds with no cache, and still deletes the file.
+mkdir -p "$WORK/fakeenv"
+printf '%s\n' '#!/usr/bin/env bash' 'env >"$FAKE_DOCKER_OUT/up-full-env"' 'echo "{\"data\":{\"project\":\"p\",\"instances\":[]}}"' >"$WORK/fakeenv/rystic"
+chmod +x "$WORK/fakeenv/rystic"
 printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$WORK/state-login-token-state/vars/build_cache_env"
-STATE_OF=login-token-state SUB='up' run_case up-stack-cache-file INPUT_TOKEN="$FAKE_TOKEN" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" RUNNER_ENVIRONMENT=github-hosted
+STATE_OF=login-token-state SUB='up' run_case up-stack-cache-file INPUT_TOKEN="$FAKE_TOKEN" PATH="$WORK/fakeenv:$PATH" FAKE_DOCKER_OUT="$WORK" RUNNER_ENVIRONMENT=github-hosted BUILD_CACHE_LINES=x
 assert "up-stack-cache-file: passes" [ "$rc" = 0 ]
 assert "up-stack-cache-file: the file goes" [ ! -e "$WORK/state-login-token-state/vars/build_cache_env" ]
+assert "up-stack-cache-file: rystic up gets no token, even with the job's BUILD_CACHE_LINES" bash -c '! grep -qE "^(ACTIONS_RUNTIME_TOKEN|BUILD_CACHE_LINES)=" "$1"' _ "$WORK/up-full-env"
 printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$WORK/state-compose-only/vars/build_cache_env"
 STATE_OF=compose-only SUB='up' run_case up-compose-cache-file INPUT_LICENSE="$FAKE_LICENSE" PATH="$WORK/fakebin:$PATH" FAKE_DOCKER_OUT="$WORK" RUNNER_ENVIRONMENT=github-hosted
 assert "up-compose-cache-file: passes" [ "$rc" = 0 ]
@@ -1710,8 +1714,22 @@ assert "disk-floor-short: passes" [ "$rc" = 0 ]
 assert "disk-floor-short: waits for the deletion" gone usr/local/lib/android
 assert "disk-floor-short: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
 assert "disk-floor-short: marks it finished" grep -qx finished "$WORK/state-disk-floor/vars/disk"
-STATE_OF=disk-floor SUB=up run_case disk-floor-not-a-number "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=7.5
-assert "disk-floor-not-a-number: passes, at the default floor" [ "$rc" = 0 ]
+# A floor that is no small whole number is the default's.
+for floor in 7.5 99999999999999; do
+  disk_tree
+  STATE_OF=disk-floor SUB=disk run_case "disk-floor-$floor-disk" "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slower-sudo"
+  STATE_OF=disk-floor SUB=up run_case "disk-floor-$floor" "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=$floor
+  assert "disk-floor-$floor: passes" [ "$rc" = 0 ]
+  assert "disk-floor-$floor: at the 10 GB floor" grep -qE '10 GB or more|free disk after' <<<"$out"
+  disk_settled disk-floor
+done
+# A leading zero reads as base 10.
+disk_tree
+STATE_OF=disk-floor SUB=disk run_case disk-floor-08-disk "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slower-sudo"
+STATE_OF=disk-floor SUB=up run_case disk-floor-08 "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=08
+assert "disk-floor-08: passes" [ "$rc" = 0 ]
+assert "disk-floor-08: at an 8 GB floor" grep -qE ', 8 GB or more|free disk after' <<<"$out"
+disk_settled disk-floor
 
 echo
 if [ "$failures" -gt 0 ]; then
