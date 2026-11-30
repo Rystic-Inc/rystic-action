@@ -8,7 +8,7 @@
 #             results; a failure is a notice, never a failed run
 #   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
 #             image preinstalls that no stack uses, in the background; up
-#             waits for it before it builds
+#             waits for it only while the free disk is under the floor
 #   install   installs the rystic CLI at rystic-version and puts it on PATH,
 #             timing itself; a prerelease build comes from BUILDS_URL over the
 #             job's OIDC token
@@ -18,7 +18,9 @@
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
 #             working directory's rystic.yaml pins (rystic compose --frozen up;
-#             with a prerelease build, its simulator images first)
+#             with a prerelease build, its simulator images first; on a
+#             GitHub-hosted runner, with the build cache's token the cache
+#             step saved)
 #   baseline  on a pull request with rystic compose, writes .rystic/baseline.json:
 #             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
@@ -75,10 +77,15 @@ SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME PO
 # SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
 # the toolchains a setup action put on PATH or in the environment.
 FREE_DISK_DIRS='/usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup'
-# The most disk waits for the deletion before it leaves the rest to up, and
-# the most up waits for it.
-FREE_DISK_WAIT=${RYSTIC_FREE_DISK_WAIT:-45}
+# The most up waits for the deletion, and the free disk, in GB, at which it
+# builds without waiting: an image build fills the disk over minutes, and the
+# deletion ends in about one.
 FREE_DISK_UP_WAIT=600
+FREE_DISK_FLOOR_GB=${RYSTIC_FREE_DISK_FLOOR_GB:-10}
+if [[ $FREE_DISK_FLOOR_GB =~ ^[0-9]{1,6}$ ]]; then FREE_DISK_FLOOR_GB=$((10#$FREE_DISK_FLOOR_GB)); else FREE_DISK_FLOOR_GB=10; fi
+# What the cache step saves of the job's environment for up: the token and
+# URLs of GitHub's cache service, which the app's image build reads.
+BUILD_CACHE_VARS="ACTIONS_RUNTIME_TOKEN ACTIONS_RESULTS_URL ACTIONS_CACHE_URL ACTIONS_CACHE_SERVICE_V2"
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
 
@@ -304,6 +311,8 @@ compose_project() {
 
 # disk_free: the free space on the runner's root disk, in GB.
 disk_free() { df -Pk "${RYSTIC_FREE_DISK_ROOT:-/}" | awk 'NR == 2 { printf "%.1f GB", $4 / 1048576 }'; }
+# disk_free_kb: the same, in KB.
+disk_free_kb() { df -Pk "${RYSTIC_FREE_DISK_ROOT:-/}" | awk 'NR == 2 { print $4 }'; }
 
 # disk_named: one path a line, each a value or PATH entry of the environment
 # that the image's own /etc/environment does not set in that variable, or a
@@ -386,7 +395,7 @@ cmd_disk() {
   note "deleting: $(tr '\n' ' ' <"$STATE/disk-targets")"
   # In the background, eight at a time and a level down, so the biggest tree
   # (the Android SDK) splits; its own session and no shared output, so the
-  # step ends without it. up waits for its done file before it builds.
+  # step ends without it. up waits for its done file while disk is short.
   # Its own done file, so a deletion an earlier use of the action left
   # running never marks this one done.
   local done_file
@@ -405,15 +414,17 @@ cmd_disk() {
   else
     bash -c "$script" disk "$STATE/disk-targets" "$done_file" ${sudo[@]+"${sudo[@]}"} >"$STATE/disk.log" 2>&1 </dev/null &
   fi
-  disk_wait "$FREE_DISK_WAIT" || note "still deleting after ${FREE_DISK_WAIT}s: up waits for the rest before it builds"
+  note "deleting in the background: up waits for it only while the free disk is under ${FREE_DISK_FLOOR_GB} GB"
 }
 
-# disk_wait SECONDS: waits for disk's deletion, and logs the free disk after it.
-# Fails when it is still running at SECONDS.
+# disk_wait SECONDS [FLOOR_GB]: waits for disk's deletion, and logs the free
+# disk after it. Returns 1 when it is still running at SECONDS, and 2 at once
+# while it runs with FLOOR_GB or more free.
 disk_wait() {
   [ "$(state_get disk)" = pending ] || return 0
-  local i=0
+  local i=0 free
   while [ ! -f "$(state_get disk_done)" ]; do
+    if [ -n "${2:-}" ] && free=$(disk_free_kb) && [[ $free =~ ^[0-9]+$ ]] && [ "$free" -ge $(($2 * 1048576)) ]; then return 2; fi
     [ "$i" -lt "$1" ] || return 1
     sleep 1
     i=$((i + 1))
@@ -690,8 +701,13 @@ exchange_key() {
 }
 
 cmd_up() {
-  local file project timeout secret
-  disk_wait "$FREE_DISK_UP_WAIT" || note "the disk clean-up is still running after ${FREE_DISK_UP_WAIT}s: building anyway"
+  local file project timeout secret rc=0
+  build_cache_take
+  disk_wait "$FREE_DISK_UP_WAIT" "$FREE_DISK_FLOOR_GB" || rc=$?
+  case $rc in
+    1) note "the disk clean-up is still running after ${FREE_DISK_UP_WAIT}s: building anyway" ;;
+    2) note "free disk $(disk_free), ${FREE_DISK_FLOOR_GB} GB or more: building while the disk clean-up finishes" ;;
+  esac
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   secret=$(credential_secret)
   # Post, which runs last, needs the key to leave it out of what it sends.
@@ -749,10 +765,33 @@ cmd_up_rystic_compose() {
     pin=(--no-digest)
   fi
   : >"$STATE/up-started"
-  rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2" || rc=$?
+  (build_cache_env && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
+}
+
+# build_cache_take: what the cache step saved, into BUILD_CACHE_LINES on a
+# GitHub-hosted runner, the file deleted in every mode, so start and run
+# never read the token.
+unset BUILD_CACHE_LINES
+BUILD_CACHE_LINES=''
+build_cache_take() {
+  local f=$STATE/vars/build_cache_env
+  [ -f "$f" ] || return 0
+  [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || BUILD_CACHE_LINES=$(cat "$f")
+  rm -f "$f"
+}
+
+# build_cache_env: exports the allowed names of BUILD_CACHE_LINES, so the
+# overlay gives the app's image build the cache; without them it has none.
+build_cache_env() {
+  local line k v
+  while IFS= read -r line; do
+    k=${line%%=*} v=${line#*=}
+    [[ $line == *=* && " $BUILD_CACHE_VARS " == *" $k "* && -n $v ]] && export "$k=$v"
+  done <<<"$BUILD_CACHE_LINES"
+  return 0
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
@@ -1024,6 +1063,8 @@ cmd_logs() {
   # Two uses in one run, a matrix's legs among them, need two artifact names;
   # the name goes out first, so a failure below never leaves the default.
   local name
+  # The free disk after the clean-up, when up built without waiting for it.
+  disk_wait 0 || true
   name=$(input LOGS_NAME)
   [ -n "$name" ] || name=rystic-logs-${GITHUB_JOB:-job}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
   [ -z "${GITHUB_OUTPUT:-}" ] || echo "name=$name" >>"$GITHUB_OUTPUT"
@@ -1084,7 +1125,7 @@ cmd_down() {
     fi
   fi
   if command -v docker >/dev/null && [ -d "$DOCKER_CONFIG" ]; then docker logout "$REGISTRY" >/dev/null 2>&1 || true; fi
-  rm -rf "$DOCKER_CONFIG"
+  rm -rf "$DOCKER_CONFIG" "$STATE/vars/build_cache_env"
   [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
 }
 
