@@ -292,6 +292,7 @@ mkdir -p "$WORK/fakecompose"
 printf '%s\n' '#!/usr/bin/env bash' \
   'echo "$*" >>"$FAKE_OUT/rystic-args"' \
   'echo "pwd=$PWD project=${COMPOSE_PROJECT_NAME:-unset} license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >>"$FAKE_OUT/rystic-env"' \
+  'echo "cache=${ACTIONS_RUNTIME_TOKEN:-unset} url=${ACTIONS_RESULTS_URL:-unset} other=${OTHER_VAR:-unset}" >>"$FAKE_OUT/rystic-cache-env"' \
   'case " $* " in' \
   '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml, and this stack cannot refuse every call to it (it has no gateway, or its gateway sets egress: open)" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && : >.rystic/docker-compose.yaml ;;' \
   '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
@@ -310,6 +311,21 @@ assert "rystic-compose-up: runs rystic compose --frozen up, detached and built" 
 assert "rystic-compose-up: in the working directory, under the run's own project, with the token alone" \
   grep -qxF "pwd=$WORK/app project=rystic-42-test-1 license=unset token=$FAKE_TOKEN" "$WORK/rc/rystic-env"
 assert "rystic-compose-up: the overlay is there" [ -f "$WORK/app/.rystic/docker-compose.yaml" ]
+assert "rystic-compose-up: no build cache without the cache step" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
+# The cache step's token and URLs reach rystic compose up on a hosted runner alone, and nothing else in the file does.
+CACHE_ENV=$WORK/state-rystic-compose-up-state/vars/build_cache_env
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ OTHER_VAR=x >"$CACHE_ENV"
+rm -f "$WORK/rc/"*
+STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-cache "$T" "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=github-hosted
+assert "rystic-compose-up-cache: passes" [ "$rc" = 0 ]
+assert "rystic-compose-up-cache: up gets the cache's token and URL, nothing else" grep -qx 'cache=tok url=https://results.example/ other=unset' "$WORK/rc/rystic-cache-env"
+assert "rystic-compose-up-cache: the file goes once read" [ ! -e "$CACHE_ENV" ]
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ >"$CACHE_ENV"
+rm -f "$WORK/rc/"*
+STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-self-hosted "$T" "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=self-hosted
+assert "rystic-compose-up-self-hosted: passes" [ "$rc" = 0 ]
+assert "rystic-compose-up-self-hosted: builds with no cache" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
+assert "rystic-compose-up-self-hosted: the file goes" [ ! -e "$CACHE_ENV" ]
 rm -f "$WORK/rc/"*
 SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-logs "$FC" "$RC_OUT"
 assert "rystic-compose-logs: passes" [ "$rc" = 0 ]
@@ -1584,6 +1600,12 @@ disk_tree() {
 IMAGE_ENV=(ANDROID_HOME="$DISK/usr/local/lib/android/sdk" GOROOT_1_22_X64="$CACHE/go/1.22/x64")
 HOSTED=(RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux ImageOS=ubuntu24 RYSTIC_FREE_DISK_ROOT="$DISK" RYSTIC_FREE_DISK_SUDO= AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache)
 gone() { [ ! -e "$DISK/$1" ]; }
+# disk_settled STATE: waits for the deletion the disk step in STATE left running.
+disk_settled() {
+  local f
+  f=$(cat "$WORK/state-$1/vars/disk_done" 2>/dev/null) || return 0
+  for _ in $(seq 30); do [ -f "$f" ] && return 0; sleep 1; done
+}
 kept() { [ -e "$DISK/$1" ]; }
 
 expect_ok disk-check "$L" "$STACK"
@@ -1591,7 +1613,10 @@ disk_tree
 STATE_OF=disk-check SUB=disk run_case disk-hosted "${HOSTED[@]}" "${IMAGE_ENV[@]}" PATH="$DISK/usr/share/dotnet:$PATH" pythonLocation="$CACHE/Python/3.12.3/x64"
 assert "disk-hosted: exits 0" [ "$rc" = 0 ]
 assert "disk-hosted: logs the free disk before" grep -qE '^rystic-action: free disk before: [0-9.]+ GB$' <<<"$out"
-assert "disk-hosted: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
+assert "disk-hosted: leaves the deletion in the background" grep -qF 'deleting in the background: up waits for it only while the free disk is under 10 GB' <<<"$out"
+disk_settled disk-check
+STATE_OF=disk-check SUB=logs run_case disk-hosted-logs "${HOSTED[@]}"
+assert "disk-hosted: logs the free disk after, once the deletion ends" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
 for d in usr/local/lib/android usr/share/dotnet opt/ghc opt/hostedtoolcache/CodeQL opt/hostedtoolcache/go opt/hostedtoolcache/Python/3.11.9; do
   assert "disk-hosted: deletes $d" gone "$d"
 done
@@ -1601,12 +1626,14 @@ assert "disk-hosted: keeps the Python the environment names" kept opt/hostedtool
 disk_tree
 STATE_OF=disk-check SUB=disk run_case disk-setup-dotnet "${HOSTED[@]}" DOTNET_ROOT="$DISK/usr/share/dotnet/" \
   PATH="$DISK/usr/local/.ghcup/bin:$PATH" AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache/ GOROOT="$CACHE/go/1.22"
+disk_settled disk-check
 assert "disk-setup-dotnet: keeps the .NET DOTNET_ROOT names" kept usr/share/dotnet/sdk/file
 assert "disk-setup-dotnet: keeps the Go a value ending at its version names, with a trailing slash on the tool cache" kept opt/hostedtoolcache/go/1.22/x64/file
 assert "disk-setup-dotnet: still deletes the Android SDK" gone usr/local/lib/android
 expect_ok disk-run-names "$L" "$STACK" INPUT_RUN="$CACHE/Python/3.11.9/x64/bin/python -m pytest"
 disk_tree
 STATE_OF=disk-run-names SUB=disk run_case disk-run-names-run "${HOSTED[@]}"
+disk_settled disk-run-names
 assert "disk-run-names: keeps the Python run names" kept opt/hostedtoolcache/Python/3.11.9/x64/file
 assert "disk-run-names: deletes the other Python" gone opt/hostedtoolcache/Python/3.12.3
 
@@ -1637,19 +1664,39 @@ assert "disk-off: deletes nothing" kept opt/hostedtoolcache/CodeQL/2.19/x64/file
 # A slow deletion: the step ends at its wait and leaves the rest running.
 printf '#!/bin/sh\n[ "$1" = true ] || sleep 3\nexec "$@"\n' >"$WORK/slow-sudo" && chmod +x "$WORK/slow-sudo"
 start=$SECONDS
-STATE_OF=disk-check SUB=disk run_case disk-slow "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo" RYSTIC_FREE_DISK_WAIT=0
+STATE_OF=disk-check SUB=disk run_case disk-slow "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo"
 assert "disk-slow: exits 0" [ "$rc" = 0 ]
 assert "disk-slow: ends before the deletion does" [ $((SECONDS - start)) -lt 3 ]
-assert "disk-slow: says up waits" grep -qF 'up waits for the rest' <<<"$out"
+assert "disk-slow: says up waits only while disk is short" grep -qF 'up waits for it only while the free disk is under' <<<"$out"
 assert "disk-slow: leaves the wait to up" grep -qx pending "$WORK/state-disk-check/vars/disk"
 slow_done=$(cat "$WORK/state-disk-check/vars/disk_done")
 # A second use of the action in the job: the first deletion's end never marks it done.
 expect_ok disk-check "$L" "$STACK"
 disk_tree
-STATE_OF=disk-check SUB=disk run_case disk-slow-again "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo" RYSTIC_FREE_DISK_WAIT=0
+STATE_OF=disk-check SUB=disk run_case disk-slow-again "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slow-sudo"
 assert "disk-slow-again: its own done file" [ "$(cat "$WORK/state-disk-check/vars/disk_done")" != "$slow_done" ]
 for _ in $(seq 60); do [ -f "$(cat "$WORK/state-disk-check/vars/disk_done")" ] && break; sleep 1; done
 assert "disk-slow: the deletion finishes in the background" gone usr/local/lib/android
+
+# up builds at once with the floor free, and waits for the deletion under it.
+mkdir -p "$WORK/fakeup"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "{\"data\":{\"project\":\"p\",\"instances\":[]}}"' >"$WORK/fakeup/rystic"
+chmod +x "$WORK/fakeup/rystic"
+printf '#!/bin/sh\n[ "$1" = true ] || sleep 4\nexec "$@"\n' >"$WORK/slower-sudo" && chmod +x "$WORK/slower-sudo"
+expect_ok disk-floor "$L" "$STACK"
+disk_tree
+STATE_OF=disk-floor SUB=disk run_case disk-floor-disk "${HOSTED[@]}" RYSTIC_FREE_DISK_SUDO="$WORK/slower-sudo"
+start=$SECONDS
+STATE_OF=disk-floor SUB=up run_case disk-floor-room "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=0
+assert "disk-floor-room: passes" [ "$rc" = 0 ]
+assert "disk-floor-room: builds without waiting" [ $((SECONDS - start)) -lt 3 ]
+assert "disk-floor-room: says the clean-up goes on" grep -qF 'building while the disk clean-up finishes' <<<"$out"
+assert "disk-floor-room: leaves the deletion pending" grep -qx pending "$WORK/state-disk-floor/vars/disk"
+STATE_OF=disk-floor SUB=up run_case disk-floor-short "${HOSTED[@]}" "$L" PATH="$WORK/fakeup:$PATH" RYSTIC_FREE_DISK_FLOOR_GB=1000000000
+assert "disk-floor-short: passes" [ "$rc" = 0 ]
+assert "disk-floor-short: waits for the deletion" gone usr/local/lib/android
+assert "disk-floor-short: logs the free disk after" grep -qE '^rystic-action: free disk after: [0-9.]+ GB$' <<<"$out"
+assert "disk-floor-short: marks it finished" grep -qx finished "$WORK/state-disk-floor/vars/disk"
 
 echo
 if [ "$failures" -gt 0 ]; then

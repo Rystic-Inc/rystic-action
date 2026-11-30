@@ -54,7 +54,7 @@ inputs:
     required: false
     default: ''
   free-disk:
-    description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) before the stack builds, freeing about 20 to 30 GB. Self-hosted runners, custom images and container jobs are left as they are.'
+    description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) in the background, freeing about 20 to 30 GB. The stack waits for it before it builds only while the runner has under 10 GB free. Self-hosted runners, custom images and container jobs are left as they are.'
     required: false
     default: 'true'
   github-token:
@@ -125,6 +125,22 @@ runs:
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
+    # On a GitHub-hosted runner, saves the cache service's token and URLs,
+    # which a composite action's shell steps lack, for up alone: rystic compose
+    # then builds the app's image with GitHub's cache. Elsewhere there is none.
+    - id: cache
+      if: runner.environment == 'github-hosted'
+      continue-on-error: true
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('fs');
+          const dir = `${process.env.RYSTIC_ACTION_STATE || `${process.env.RUNNER_TEMP}/rystic-action`}/vars`;
+          const names = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_URL', 'ACTIONS_CACHE_SERVICE_V2'];
+          if (!process.env.ACTIONS_RUNTIME_TOKEN) return;
+          core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(`${dir}/build_cache_env`, names.filter((n) => process.env[n]).map((n) => `${n}=${process.env[n]}\n`).join(''), { mode: 0o600 });
     - id: up
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
