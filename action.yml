@@ -87,7 +87,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - id: check
+    - name: Check the inputs
+      id: check
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" check'
       env:
@@ -107,19 +108,23 @@ runs:
         INPUT_FREE_DISK: ${{ inputs.free-disk }}
     # With post-results, Shipyard's check shows the run in progress from here;
     # a failed send is a notice, never a failed test run.
-    - id: started
+    - name: Tell Shipyard the run started
+      id: started
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" started'
     # A failed clean-up leaves the disk as it is, never a failed test run.
-    - id: disk
+    - name: Free disk space
+      id: disk
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" disk'
-    - id: install
+    - name: Install the Rystic CLI
+      id: install
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
-    - id: login
+    - name: Sign in to the Rystic registry
+      id: login
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" login'
       env:
@@ -128,7 +133,8 @@ runs:
     # On a GitHub-hosted runner, saves the cache service's token and URLs,
     # which a composite action's shell steps lack, for up alone: rystic compose
     # then builds the app's image with GitHub's cache. Elsewhere there is none.
-    - id: cache
+    - name: Save the GitHub build cache credentials
+      id: cache
       if: runner.environment == 'github-hosted'
       continue-on-error: true
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -141,36 +147,43 @@ runs:
           core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
           fs.mkdirSync(dir, { recursive: true });
           fs.writeFileSync(`${dir}/build_cache_env`, names.filter((n) => process.env[n]).map((n) => `${n}=${process.env[n]}\n`).join(''), { mode: 0o600 });
-    - id: up
+    - name: Start the simulators
+      id: up
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
     # Best effort: a pull request's base commit, for the CLI's diff; never fails.
-    - id: base
+    - name: Fetch the pull request's base commit
+      id: base
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
     # Best effort: the base commit's earlier scenario results, for the CLI to compare with.
-    - id: baseline
+    - name: Find the base commit's earlier results
+      id: baseline
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" baseline'
       env:
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
-    - id: start
+    - name: Start your app
+      id: start
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
-    - id: run
+    - name: Run your tests
+      id: run
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" test'
-    - id: logs
+    - name: Collect the logs
+      id: logs
       if: always() && steps.check.outcome == 'success'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" logs'
     # A failed upload is an error in the log, never a failed test run.
-    - if: always() && steps.check.outcome == 'success'
+    - name: Upload the logs
+      if: always() && steps.check.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -178,10 +191,12 @@ runs:
         path: ${{ runner.temp }}/rystic-action/logs
         if-no-files-found: ignore
         retention-days: 7
-    - if: always() && steps.check.outcome == 'success'
+    - name: Stop your app and the simulators
+      if: always() && steps.check.outcome == 'success'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" down'
-    - id: report
+    - name: Write the results
+      id: report
       if: always() && steps.check.outcome == 'success'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" report'
@@ -191,7 +206,8 @@ runs:
         OUTCOME_UP: ${{ steps.up.outcome }}
         OUTCOME_START: ${{ steps.start.outcome }}
         OUTCOME_RUN: ${{ steps.run.outcome }}
-    - if: always() && steps.check.outcome == 'success'
+    - name: Upload the results
+      if: always() && steps.check.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -200,12 +216,14 @@ runs:
         if-no-files-found: ignore
         retention-days: 7
     # Keeps a push's or a same-repository pull request's scenario results as its tree's baseline.
-    - id: save
+    - name: Keep the results as the baseline
+      id: save
       if: always() && steps.check.outcome == 'success'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" save'
-    - if: always() && steps.save.outputs.name != ''
+    - name: Upload the baseline
+      if: always() && steps.save.outputs.name != ''
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -215,7 +233,8 @@ runs:
         retention-days: 90
         overwrite: true
     # A failed post is a warning in the log, never a failed test run.
-    - if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true'
+    - name: Send the results to Shipyard
+      if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" post'
