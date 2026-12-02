@@ -37,7 +37,7 @@ inputs:
   wait-timeout:
     description: Seconds to wait for the stack to come up, and then for wait-for to answer.
     required: false
-    default: '180'
+    default: '300'
   run:
     description: The command that runs your tests. Its exit status is the step's.
     required: true

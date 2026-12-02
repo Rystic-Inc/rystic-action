@@ -259,7 +259,7 @@ cmd_check_inputs() {
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
-  [[ ${INPUT_WAIT_TIMEOUT:=180} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
+  [[ ${INPUT_WAIT_TIMEOUT:=300} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
   [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ || $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] ||
     die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
   if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
@@ -1033,7 +1033,7 @@ app_output() {
 cmd_wait() {
   local url timeout err status
   url=$(input WAIT_FOR) timeout=$(input WAIT_TIMEOUT)
-  timeout=${timeout:-180}
+  timeout=${timeout:-300}
   [ -n "$url" ] || return 0
   local deadline=$((SECONDS + timeout))
   while :; do
