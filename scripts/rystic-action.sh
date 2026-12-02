@@ -72,6 +72,8 @@ BUILDS_URL=${RYSTIC_BUILDS_URL:-https://app.rystic.ai/v1/dev-builds}
 # under the App's 1 MiB; past that it leaves results.json out.
 POST_LOG_BYTES=65536
 POST_MAX_BYTES=1000000
+# wait-timeout's default, as action.yml and the README state it.
+WAIT_TIMEOUT_DEFAULT=300
 SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK'
 # What GitHub's hosted Linux image preinstalls that no stack uses: the Android
 # SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
@@ -259,7 +261,7 @@ cmd_check_inputs() {
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
-  [[ ${INPUT_WAIT_TIMEOUT:=300} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
+  [[ ${INPUT_WAIT_TIMEOUT:=$WAIT_TIMEOUT_DEFAULT} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
   [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ || $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] ||
     die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
   if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
@@ -1033,7 +1035,7 @@ app_output() {
 cmd_wait() {
   local url timeout err status
   url=$(input WAIT_FOR) timeout=$(input WAIT_TIMEOUT)
-  timeout=${timeout:-300}
+  timeout=${timeout:-$WAIT_TIMEOUT_DEFAULT}
   [ -n "$url" ] || return 0
   local deadline=$((SECONDS + timeout))
   while :; do
