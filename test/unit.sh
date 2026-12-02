@@ -405,6 +405,9 @@ assert "cache-changed: passes" [ "$rc" = 0 ]
 assert "cache-changed: saves nothing" grep -qx 'compose --progress plain build' "$WORK/rc/rystic-args"
 assert "cache-changed: says why" grep -qF 'rystic-action: the build cache was not saved: a file start or run wrote changed what your images build from' <<<"$out"
 assert "cache-changed: names the step that ran again, and no other" bash -c 'grep -qxF "  [web 3/3] RUN npm ci" <<<"$1" && ! grep -qF "COPY package.json" <<<"$1"' _ "$out"
+cache_run cache-changed-two FAKE_CHECK_OUT=$'#9 [web 3/3] RUN npm ci\n#9 DONE 12.0s\n#8 [web base 2/3] COPY package.json ./\n#8 DONE 0.1s\n'
+assert "cache-changed-two: names both steps, indented and in order" \
+  bash -c 'grep -A2 "these steps ran again" <<<"$1" | tail -n 2 | cmp -s - <(printf "%s\n" "  [web 3/3] RUN npm ci" "  [web base 2/3] COPY package.json ./")' _ "$out"
 # One service builds with no name in its steps; ADD of a URL checks it again
 # in a vertex of its own beside the cached one.
 cache_run cache-one-service FAKE_CHECK_OUT=$'#5 [2/3] COPY a.txt /a\n#5 CACHED\n#6 [3/3] RUN make\n#6 CACHED\n'

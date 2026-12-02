@@ -843,7 +843,7 @@ cmd_cache() {
       note "the build cache was not saved: the build that checks it showed no COPY, ADD or RUN step"
     else
       note "the build cache was not saved: a file start or run wrote changed what your images build from, so these steps ran again (list such files, and .rystic, in .dockerignore):"
-      printf '  %s\n' "$changed"
+      printf '%s\n' "$changed" | sort | sed 's/^/  /'
     fi
     return 0
   fi
