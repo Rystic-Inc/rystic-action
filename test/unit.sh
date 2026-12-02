@@ -297,7 +297,7 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'case " $* " in' \
   '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml, and this stack cannot refuse every call to it (it has no gateway, or its gateway sets egress: open)" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && printf "%s" "${FAKE_OVERLAY:-}" >.rystic/docker-compose.yaml ;;' \
   '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
-  '  *" build "*) echo "docker_config=${DOCKER_CONFIG:-unset}" >>"$FAKE_OUT/rystic-build-env"; cat .rystic/docker-compose.yaml >"$FAKE_OUT/rystic-build-overlay"; [ -z "${FAKE_BUILD_EXIT:-}" ] || exit "$FAKE_BUILD_EXIT" ;;' \
+  '  *" build "*) echo "docker_config=${DOCKER_CONFIG:-unset}" >>"$FAKE_OUT/rystic-build-env"; cp "$DOCKER_CONFIG/config.json" "$FAKE_OUT/rystic-build-config" 2>/dev/null || true; cat .rystic/docker-compose.yaml >"$FAKE_OUT/rystic-build-overlay"; [ -z "${FAKE_BUILD_EXIT:-}" ] || exit "$FAKE_BUILD_EXIT" ;;' \
   '  *" logs "*) echo "a service log line" ;;' \
   '  *" ps "*) echo "NAME STATUS" ;;' \
   '  " help --json compose ") [ -z "${FAKE_HELP_EXIT:-}" ] || exit "$FAKE_HELP_EXIT"; [ -z "${FAKE_SUMMARY:-}" ] && a="up|run" || a="up|run | summary [--seconds n] [results file] | wait"; printf "{\"data\":{\"commands\":[{\"name\":\"compose\",\"args\":\"%s\"}]}}" "$a" ;;' \
@@ -358,8 +358,8 @@ SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down-cache-f
 assert "rystic-compose-down-cache-file: the file goes" [ ! -e "$CACHE_ENV" ]
 rm -f "$WORK/rc/"*
 # cache saves the build cache an up only read, with rystic compose build on
-# up's overlay and the runner's Docker config, and deletes the token file in
-# every case; a failed save is a warning.
+# up's overlay and a private Docker config holding the runner's logins, and
+# deletes the token file in every case; a failed save is a warning.
 RC_OVERLAY=$WORK/app/.rystic/docker-compose.yaml
 READ_ONLY=$'services:\n  web:\n    build:\n      cache_from:\n      - type=gha,scope=rystic-web\n'
 SAVING="$READ_ONLY"$'      cache_to:\n      - type=gha,mode=max,scope=rystic-web,ignore-error=true\n'
@@ -382,31 +382,24 @@ cache_run() {
 cache_up cache-saves "$READ_ONLY"
 # A command in run that rewrites the overlay, with no token, leaves no cache in it.
 printf 'services: {}\n' >"$RC_OVERLAY"
+mkdir -p "$WORK/runner-docker"
+printf '%s\n' '{"auths":{"ghcr.io":{"auth":"eA=="},"registry.rystic.ai":{"auth":"eQ=="}},"credsStore":"desktop"}' >"$WORK/runner-docker/config.json"
 cache_run cache-saves DOCKER_CONFIG="$WORK/runner-docker"
 assert "cache-saves: passes" [ "$rc" = 0 ]
 assert "cache-saves: runs rystic compose build" grep -qx 'compose build' "$WORK/rc/rystic-args"
 assert "cache-saves: in the working directory, under the run's own project" grep -qF "pwd=$WORK/app project=rystic-42-test-1 " "$WORK/rc/rystic-env"
 assert "cache-saves: with the cache's token and URL" grep -qxF 'cache=tok url=https://results.example/ other=unset' "$WORK/rc/rystic-cache-env"
 assert "cache-saves: on up's overlay" cmp -s "$WORK/rc/rystic-build-overlay" <(printf '%s' "$READ_ONLY")
-assert "cache-saves: with the runner's Docker config" grep -qxF "docker_config=$WORK/runner-docker" "$WORK/rc/rystic-build-env"
+assert "cache-saves: with the action's own Docker config" grep -qxF "docker_config=$WORK/state-rystic-compose-up-state/docker-config" "$WORK/rc/rystic-build-env"
+assert "cache-saves: holding the runner's logins but Rystic's, and no credential store" \
+  jq -e '.auths | keys == ["ghcr.io"]' "$WORK/rc/rystic-build-config"
+assert "cache-saves: the config goes after" [ ! -e "$WORK/state-rystic-compose-up-state/docker-config" ]
 assert "cache-saves: says how long it took" grep -qE '^rystic-action: saved the build cache in [0-9]+ s$' <<<"$out"
 assert "cache-saves: the file goes" [ ! -e "$CACHE_ENV" ]
-cache_run cache-no-runner-config
-assert "cache-no-runner-config: with no Docker config of the action's" grep -qx 'docker_config=unset' "$WORK/rc/rystic-build-env"
 cache_run cache-fails FAKE_BUILD_EXIT=3
 assert "cache-fails: passes" [ "$rc" = 0 ]
 assert "cache-fails: warns" grep -qF '::warning title=rystic-action::the build cache was not saved (rystic compose build exited 3)' <<<"$out"
 assert "cache-fails: the file goes" [ ! -e "$CACHE_ENV" ]
-# A working directory start or run changed is not built in.
-git -C "$WORK/app" init -q
-cache_up cache-tree "$READ_ONLY"
-: >"$WORK/app/coverage.out"
-cache_run cache-tree
-assert "cache-tree: passes" [ "$rc" = 0 ]
-assert "cache-tree: builds nothing" [ ! -e "$WORK/rc/rystic-args" ]
-assert "cache-tree: says why" grep -qF 'rystic-action: the build cache was not saved: start or run changed files in the working directory' <<<"$out"
-assert "cache-tree: the file goes" [ ! -e "$CACHE_ENV" ]
-rm -rf "$WORK/app/.git" "$WORK/app/coverage.out"
 # Nothing to save: an up that saved the cache itself, as an older CLI's does,
 # one with no cache, an up with no token, a self-hosted runner.
 cache_up cache-up-saved "$SAVING"
