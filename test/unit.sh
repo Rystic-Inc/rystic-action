@@ -400,7 +400,7 @@ assert "cache-saves: the config goes after" [ ! -e "$WORK/state-rystic-compose-u
 assert "cache-saves: says how long it took" grep -qE '^rystic-action: saved the build cache in [0-9]+ s$' <<<"$out"
 assert "cache-saves: the file goes" [ ! -e "$CACHE_ENV" ]
 # A step that ran again took in a file start or run wrote: nothing is saved.
-cache_run cache-changed FAKE_CHECK_OUT="${FAKE_CACHED_OUT/$'\#9 CACHED'/$'#9 DONE 12.0s'}"
+cache_run cache-changed FAKE_CHECK_OUT=$'#8 [web base 2/3] COPY package.json ./\n#8 CACHED\n#9 [web 3/3] RUN npm ci\n#9 DONE 12.0s\n'
 assert "cache-changed: passes" [ "$rc" = 0 ]
 assert "cache-changed: saves nothing" grep -qx 'compose --progress plain build' "$WORK/rc/rystic-args"
 assert "cache-changed: says why" grep -qF 'rystic-action: the build cache was not saved: a file start or run wrote changed what your images build from' <<<"$out"
