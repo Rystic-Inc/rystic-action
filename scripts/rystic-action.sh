@@ -35,6 +35,9 @@
 #   post      with post-results, sends them, the end of the test's output and
 #             the run's length to the Shipyard GitHub App over the job's OIDC
 #             token; a failure is a warning, never a failed run
+#   cache     on a GitHub-hosted runner, saves the build cache up only read,
+#             with the token the second cache step saved; a failure is a
+#             warning, never a failed run
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
@@ -608,18 +611,8 @@ cmd_login() {
     note "docker is not installed: skipping the registry login (a stack-file's native simulators do not need it)"
     return
   fi
-  # A private config keeps the credential off the runner's own. It starts from
-  # the runner's registry logins, so a Compose file's other images still pull,
-  # but not its credential store, which would keep the credential past the run.
-  local runner_config=${RUNNER_DOCKER_CONFIG:-$HOME/.docker} err secret user
-  mkdir -p "$DOCKER_CONFIG"
-  if [ -d "$runner_config/cli-plugins" ] && [ ! -e "$DOCKER_CONFIG/cli-plugins" ]; then
-    ln -s "$runner_config/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
-  fi
-  if [ -f "$runner_config/config.json" ]; then
-    jq --arg r "$REGISTRY" 'del(.currentContext, .credsStore, .auths[$r]?, .credHelpers[$r]?)' \
-      "$runner_config/config.json" >"$DOCKER_CONFIG/config.json" 2>/dev/null || rm -f "$DOCKER_CONFIG/config.json"
-  fi
+  local err secret user
+  private_docker_config
   if [ -z "${DOCKER_HOST:-}" ]; then
     state_set docker_host "$(runner_docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
   fi
@@ -629,6 +622,22 @@ cmd_login() {
     die "docker login to $REGISTRY refused the $user (expired, revoked, or not a current one?): ${err//"$secret"/<$user>}"
   fi
   note "docker logged in to $REGISTRY"
+}
+
+# private_docker_config: a private config keeps the credential off the
+# runner's own. It starts from the runner's registry logins, so a Compose
+# file's other images still pull, but not its credential store, which would
+# keep the credential past the run.
+private_docker_config() {
+  local runner_config=${RUNNER_DOCKER_CONFIG:-$HOME/.docker}
+  mkdir -p "$DOCKER_CONFIG"
+  if [ -d "$runner_config/cli-plugins" ] && [ ! -e "$DOCKER_CONFIG/cli-plugins" ]; then
+    ln -s "$runner_config/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+  fi
+  if [ -f "$runner_config/config.json" ]; then
+    jq --arg r "$REGISTRY" 'del(.currentContext, .credsStore, .auths[$r]?, .credHelpers[$r]?)' \
+      "$runner_config/config.json" >"$DOCKER_CONFIG/config.json" 2>/dev/null || rm -f "$DOCKER_CONFIG/config.json"
+  fi
 }
 
 # exchange_key: trades the job's OIDC token at EXCHANGE_URL for a short-lived
@@ -767,10 +776,22 @@ cmd_up_rystic_compose() {
     pin=(--no-digest)
   fi
   : >"$STATE/up-started"
-  (build_cache_env && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
+  # up only reads the build cache; cache saves it once the results are out.
+  (build_cache_env && export RYSTIC_BUILD_CACHE=read && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
+  build_cache_mark
+}
+
+# build_cache_mark: after an up that only read the build cache (an older
+# CLI's saves it during up), keeps up's overlay for cache. Best effort.
+build_cache_mark() {
+  local overlay
+  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
+  rm -f "$STATE/up-overlay.yaml"
+  [ -n "$BUILD_CACHE_LINES" ] && grep -q 'type=gha,scope=' "$overlay" && ! grep -q 'type=gha,mode=max' "$overlay" || return 0
+  cp "$overlay" "$STATE/up-overlay.yaml" 2>/dev/null || rm -f "$STATE/up-overlay.yaml"
 }
 
 # build_cache_take: what the cache step saved, into BUILD_CACHE_LINES on a
@@ -794,6 +815,57 @@ build_cache_env() {
     [[ $line == *=* && " $BUILD_CACHE_VARS " == *" $k "* && -n $v ]] && export "$k=$v"
   done <<<"$BUILD_CACHE_LINES"
   return 0
+}
+
+# cmd_cache: saves the build cache an up only read (build_cache_mark), with
+# rystic compose build on up's overlay and a Docker config like up's, so the
+# build finds up's layers and only exports them. A build that saves nothing
+# comes first: when a file start or run wrote changed what the images build
+# from, a step runs again, and it saves nothing, so no such file reaches the
+# cache. The token file goes in every case.
+cmd_cache() {
+  local overlay start changed rc=0
+  build_cache_take
+  [ -n "$BUILD_CACHE_LINES" ] && [ -f "$STATE/up-overlay.yaml" ] && rystic_compose_ran || return 0
+  workdir
+  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
+  cmp -s "$STATE/up-overlay.yaml" "$overlay" || cp "$STATE/up-overlay.yaml" "$overlay"
+  private_docker_config
+  export COMPOSE_PROJECT_NAME
+  COMPOSE_PROJECT_NAME=$(state_get project)
+  start=$(now_ms)
+  (build_cache_env && RYSTIC_BUILD_CACHE='read' rystic compose --progress plain build) >"$STATE/cache-check.log" 2>&1 || rc=$?
+  if [ "$rc" != 0 ]; then
+    tail -n 20 "$STATE/cache-check.log"
+  elif ! changed=$(build_all_cached "$STATE/cache-check.log"); then
+    rm -rf "$DOCKER_CONFIG"
+    if [ -z "$changed" ]; then
+      note "the build cache was not saved: the build that checks it showed no COPY, ADD or RUN step"
+    else
+      note "the build cache was not saved: a file start or run wrote changed what your images build from, so these steps ran again (list such files, and .rystic, in .dockerignore):"
+      printf '%s\n' "$changed" | sort | sed 's/^/  /'
+    fi
+    return 0
+  fi
+  [ "$rc" != 0 ] || (build_cache_env && rystic compose build) || rc=$?
+  rm -rf "$DOCKER_CONFIG"
+  if [ "$rc" != 0 ]; then
+    echo "::warning title=rystic-action::the build cache was not saved (rystic compose build exited $rc), so the next run builds with an older cache or none"
+    return 0
+  fi
+  note "saved the build cache in $((($(now_ms) - start) / 1000)) s"
+}
+
+# build_all_cached LOG: a plain-progress build log has a COPY, ADD or RUN
+# step, and took each from the cache; it prints each step that ran again.
+# A step counts as cached when any of its vertices is, as ADD of a URL
+# checks the URL again in a vertex of its own.
+build_all_cached() {
+  awk '
+    /^#[0-9]+ \[([^]]* )?[0-9]+\/[0-9]+\] (COPY|ADD|RUN) / { h = substr($0, length($1) + 2); head[$1] = h; steps[h] = 1 }
+    /^#[0-9]+ CACHED$/ { if ($1 in head) cached[head[$1]] = 1 }
+    END { n = 0; bad = 0; for (h in steps) { n++; if (!(h in cached)) { print h; bad = 1 } } exit (n == 0 || bad) }
+  ' "$1"
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
@@ -1361,7 +1433,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post) "cmd_$1" ;;
+  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post | cache) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post" ;;
+  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post|cache" ;;
 esac

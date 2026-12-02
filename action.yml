@@ -83,7 +83,8 @@ outputs:
 # The logs, their upload, the teardown, the report, its upload and the post
 # run once check passed, whatever failed or was cancelled after it. The logs go up before the teardown, in case it hangs; the results,
 # which rystic compose down writes, go up after it as an artifact of their own,
-# and with post-results to the Shipyard GitHub App.
+# and with post-results to the Shipyard GitHub App. The build cache's save
+# comes after all of them, once up passed, unless the run was cancelled.
 runs:
   using: composite
   steps:
@@ -132,7 +133,7 @@ runs:
         INPUT_TOKEN: ${{ inputs.token }}
     # On a GitHub-hosted runner, saves the cache service's token and URLs,
     # which a composite action's shell steps lack, for up alone: rystic compose
-    # then builds the app's image with GitHub's cache. Elsewhere there is none.
+    # then builds the app's image reading GitHub's cache. Elsewhere there is none.
     - name: Save the GitHub build cache credentials
       id: cache
       if: runner.environment == 'github-hosted'
@@ -241,3 +242,24 @@ runs:
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
+    # Last, so the results and Shipyard's check never wait on it: the token
+    # again, for cache alone, which saves the build cache up only read. A
+    # failed save is a warning, never a failed test run.
+    - name: Save the GitHub build cache credentials again
+      if: ${{ !cancelled() && steps.up.outcome == 'success' && runner.environment == 'github-hosted' }}
+      continue-on-error: true
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          const fs = require('fs');
+          const dir = `${process.env.RYSTIC_ACTION_STATE || `${process.env.RUNNER_TEMP}/rystic-action`}/vars`;
+          const names = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_URL', 'ACTIONS_CACHE_SERVICE_V2'];
+          if (!process.env.ACTIONS_RUNTIME_TOKEN) return;
+          core.setSecret(process.env.ACTIONS_RUNTIME_TOKEN);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(`${dir}/build_cache_env`, names.filter((n) => process.env[n]).map((n) => `${n}=${process.env[n]}\n`).join(''), { mode: 0o600 });
+    - name: Save the build cache
+      if: ${{ !cancelled() && steps.up.outcome == 'success' && runner.environment == 'github-hosted' }}
+      continue-on-error: true
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" cache'
