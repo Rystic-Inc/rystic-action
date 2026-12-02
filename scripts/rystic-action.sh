@@ -819,8 +819,10 @@ build_cache_env() {
 
 # cmd_cache: saves the build cache an up only read (build_cache_mark), with
 # rystic compose build on up's overlay and a Docker config like up's, so the
-# build finds up's layers and only exports them. The token file goes in
-# every case.
+# build finds up's layers and only exports them. A build that saves nothing
+# comes first: when a file start or run wrote changed what the images build
+# from, a step runs again, and it saves nothing, so no such file reaches the
+# cache. The token file goes in every case.
 cmd_cache() {
   local overlay start rc=0
   build_cache_take
@@ -832,13 +834,29 @@ cmd_cache() {
   export COMPOSE_PROJECT_NAME
   COMPOSE_PROJECT_NAME=$(state_get project)
   start=$(now_ms)
-  (build_cache_env && rystic compose build) || rc=$?
+  (build_cache_env && RYSTIC_BUILD_CACHE='read' rystic compose --progress plain build) >"$STATE/cache-check.log" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] && ! build_all_cached "$STATE/cache-check.log"; then
+    rm -rf "$DOCKER_CONFIG"
+    note "the build cache was not saved: a file start or run wrote changed what your images build from; list such files, and .rystic, in .dockerignore"
+    return 0
+  fi
+  [ "$rc" != 0 ] || (build_cache_env && rystic compose build) || rc=$?
   rm -rf "$DOCKER_CONFIG"
   if [ "$rc" != 0 ]; then
     echo "::warning title=rystic-action::the build cache was not saved (rystic compose build exited $rc), so the next run builds with an older cache or none"
     return 0
   fi
   note "saved the build cache in $((($(now_ms) - start) / 1000)) s"
+}
+
+# build_all_cached LOG: a plain-progress build log has a COPY, ADD or RUN
+# step, and took every one from the cache.
+build_all_cached() {
+  awk '
+    /^#[0-9]+ \[[^]]* [0-9]+\/[0-9]+\] (COPY|ADD|RUN) / { steps[$1] = 1 }
+    /^#[0-9]+ CACHED$/ { cached[$1] = 1 }
+    END { n = 0; for (s in steps) { n++; if (!(s in cached)) exit 1 } exit n == 0 }
+  ' "$1"
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
