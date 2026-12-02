@@ -542,6 +542,21 @@ install_prerelease() {
   printf '%s\n' "$out"
 }
 
+# prerelease_config: rystic compose config's JSON, its errors in config.err.
+# Each variable it names as required and missing, which up's env files would
+# set, gets a placeholder for config alone, up to 32 and never one twice: only
+# the simulators' image refs are read, and up interpolates its own values.
+prerelease_config() {
+  local placeholders=() name
+  while :; do
+    env ${placeholders[@]+"${placeholders[@]}"} rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err" && return 0
+    name=$(sed -nE 's/.*required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value.*/\1/p' "$STATE/config.err" | head -n 1)
+    [ -n "$name" ] && [ "${#placeholders[@]}" -lt 32 ] && [[ " ${placeholders[*]-} " != *" $name=rystic-placeholder "* ]] || return 1
+    note "rystic compose config runs with a placeholder for $name, which the Compose files require and rystic compose up sets" >&2
+    placeholders+=("$name=rystic-placeholder")
+  done
+}
+
 # prerelease_images VERSION: loads the image of each simulator prerelease
 # build VERSION lists that the stack runs, tagged as each image rystic compose
 # starts for it, which up then starts by tag; down removes those tags. The
@@ -551,7 +566,7 @@ prerelease_images() {
   jq -e '(.simulators // []) | type == "array" and all(type == "object" and (.name | type == "string")
       and (.image | type == "string") and (.file | type == "string"))' "$manifest" >/dev/null 2>&1 ||
     die "the manifest of rystic $v lists a simulator it cannot read"
-  config=$(rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") || {
+  config=$(prerelease_config) || {
     cat "$STATE/config.err"
     die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
   }
