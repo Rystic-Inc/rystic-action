@@ -51,7 +51,7 @@ The job fails when the test command fails.
 8. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
    On a push, or a pull request from the repository itself, it keeps the run's scenario results as [the baseline](#scenarios-compared-with-the-base-commit) for later pull requests.
 9. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which completes its check and posts a pull request comment.
-10. On a GitHub-hosted runner with `rystic compose`, once the stack started, saves the build cache for the next run, unless the run was cancelled. It rebuilds from the layers the runner already holds, so it mostly uploads them to GitHub's cache; a failed save is a warning, never a failed run.
+10. On a GitHub-hosted runner with `rystic compose`, once the stack started, saves the build cache for the next run. It builds again from the layers the runner already holds, so it mostly uploads them to GitHub's cache. It saves nothing when the run was cancelled, or when `start` or `run` changed files in the working directory, which that build would take in. A failed save is a warning, never a failed run.
 
 ## The credential
 

@@ -775,7 +775,24 @@ cmd_up_rystic_compose() {
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
+  build_cache_mark
 }
+
+# build_cache_mark: after an up that only read the build cache (an older
+# CLI's saves it during up), keeps up's overlay and what the working
+# directory held, for cache.
+build_cache_mark() {
+  local overlay
+  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
+  rm -f "$STATE/up-overlay.yaml" "$STATE/up-tree"
+  [ -n "$BUILD_CACHE_LINES" ] && grep -q 'type=gha,scope=' "$overlay" && ! grep -q 'type=gha,mode=max' "$overlay" || return 0
+  cp "$overlay" "$STATE/up-overlay.yaml"
+  tree_state >"$STATE/up-tree"
+}
+
+# tree_state: the working directory's changed, untracked and ignored paths
+# but .rystic, empty outside a git checkout.
+tree_state() { git status --porcelain --ignored -- . ':(exclude).rystic' 2>/dev/null || true; }
 
 # build_cache_take: what the cache step saved, into BUILD_CACHE_LINES on a
 # GitHub-hosted runner, the file deleted in every mode, so start and run
@@ -800,17 +817,23 @@ build_cache_env() {
   return 0
 }
 
-# cmd_cache: saves the build cache rystic compose up only read, with
-# rystic compose build, which rebuilds from the runner's own layers and
-# exports them. An up that saved the cache itself, as an older CLI's does,
-# leaves nothing to save. The token file goes in every case.
+# cmd_cache: saves the build cache an up only read (build_cache_mark), with
+# rystic compose build on up's overlay, which rebuilds from the runner's own
+# layers and exports them, with the runner's Docker config. When start or
+# run changed the working directory, it saves nothing: a build now would
+# take their files in. The token file goes in every case.
 cmd_cache() {
   local overlay start rc=0
   build_cache_take
-  [ -n "$BUILD_CACHE_LINES" ] && rystic_compose_ran || return 0
-  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
-  grep -q 'type=gha,scope=' "$overlay" && ! grep -q 'type=gha,mode=max' "$overlay" || return 0
+  [ -n "$BUILD_CACHE_LINES" ] && [ -f "$STATE/up-overlay.yaml" ] && rystic_compose_ran || return 0
   workdir
+  if ! tree_state | cmp -s - "$STATE/up-tree"; then
+    note "the build cache was not saved: start or run changed files in the working directory, which a build now would take in"
+    return 0
+  fi
+  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
+  cmp -s "$STATE/up-overlay.yaml" "$overlay" || cp "$STATE/up-overlay.yaml" "$overlay"
+  if [ -n "$RUNNER_DOCKER_CONFIG" ]; then export DOCKER_CONFIG=$RUNNER_DOCKER_CONFIG; else unset DOCKER_CONFIG; fi
   export COMPOSE_PROJECT_NAME
   COMPOSE_PROJECT_NAME=$(state_get project)
   start=$(now_ms)
