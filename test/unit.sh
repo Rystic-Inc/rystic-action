@@ -293,9 +293,11 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'echo "$*" >>"$FAKE_OUT/rystic-args"' \
   'echo "pwd=$PWD project=${COMPOSE_PROJECT_NAME:-unset} license=${RYSTIC_LICENSE:-unset} token=${RYSTIC_TOKEN:-unset}" >>"$FAKE_OUT/rystic-env"' \
   'echo "cache=${ACTIONS_RUNTIME_TOKEN:-unset} url=${ACTIONS_RESULTS_URL:-unset} other=${OTHER_VAR:-unset}" >>"$FAKE_OUT/rystic-cache-env"' \
+  '[[ " $* " != *" up "* ]] || echo "read=${RYSTIC_BUILD_CACHE:-unset}" >>"$FAKE_OUT/rystic-up-read"' \
   'case " $* " in' \
   '  *" up "*) [ -z "${FAKE_UP_EXIT:-}" ] || { echo "resend is detected but not in rystic.yaml, and this stack cannot refuse every call to it (it has no gateway, or its gateway sets egress: open)" >&2; exit "$FAKE_UP_EXIT"; }; mkdir -p .rystic && : >.rystic/docker-compose.yaml ;;' \
   '  *" down "*) [ -z "${FAKE_RESULTS+x}" ] || printf "%s" "$FAKE_RESULTS" >.rystic/results.json ;;' \
+  '  *" build "*) echo "read=${RYSTIC_BUILD_CACHE:-unset}" >>"$FAKE_OUT/rystic-build-env"; [ -z "${FAKE_BUILD_EXIT:-}" ] || exit "$FAKE_BUILD_EXIT" ;;' \
   '  *" logs "*) echo "a service log line" ;;' \
   '  *" ps "*) echo "NAME STATUS" ;;' \
   '  " help --json compose ") [ -z "${FAKE_HELP_EXIT:-}" ] || exit "$FAKE_HELP_EXIT"; [ -z "${FAKE_SUMMARY:-}" ] && a="up|run" || a="up|run | summary [--seconds n] [results file] | wait"; printf "{\"data\":{\"commands\":[{\"name\":\"compose\",\"args\":\"%s\"}]}}" "$a" ;;' \
@@ -330,6 +332,7 @@ STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-cache "$T" 
 assert "rystic-compose-up-cache: passes" [ "$rc" = 0 ]
 assert "rystic-compose-up-cache: up gets the cache's token and URL, nothing else" grep -qxF 'cache=tok url=https://results.example/?a= other=unset' "$WORK/rc/rystic-cache-env"
 assert "rystic-compose-up-cache: the file goes once read" [ ! -e "$CACHE_ENV" ]
+assert "rystic-compose-up-cache: up reads the cache and leaves the save for later" grep -qx 'read=read' "$WORK/rc/rystic-up-read"
 printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ >"$CACHE_ENV"
 rm -f "$WORK/rc/"*
 STATE_OF=rystic-compose-up-state SUB='up' run_case rystic-compose-up-self-hosted "$T" "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=self-hosted
@@ -354,6 +357,52 @@ printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$CACHE_ENV"
 SUB='down' STATE_OF=rystic-compose-up-state run_case rystic-compose-down-cache-file "$FC" "$RC_OUT"
 assert "rystic-compose-down-cache-file: the file goes" [ ! -e "$CACHE_ENV" ]
 rm -f "$WORK/rc/"*
+# cache saves the build cache up only read, with rystic compose build, and
+# deletes the token file in every case; a failed save is a warning.
+RC_OVERLAY=$WORK/app/.rystic/docker-compose.yaml
+READ_ONLY=$'services:\n  web:\n    build:\n      cache_from:\n      - type=gha,scope=rystic-web\n'
+cache_case() {
+  local name=$1 overlay=$2
+  shift 2
+  printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok ACTIONS_RESULTS_URL=https://results.example/ >"$CACHE_ENV"
+  printf '%s' "$overlay" >"$RC_OVERLAY"
+  rm -f "$WORK/rc/"*
+  SUB='cache' STATE_OF=rystic-compose-up-state run_case "$name" "$FC" "$RC_OUT" "$@"
+}
+cache_case cache-saves "$READ_ONLY" RUNNER_ENVIRONMENT=github-hosted
+assert "cache-saves: passes" [ "$rc" = 0 ]
+assert "cache-saves: runs rystic compose build" grep -qx 'compose build' "$WORK/rc/rystic-args"
+assert "cache-saves: in the working directory, under the run's own project" grep -qF "pwd=$WORK/app project=rystic-42-test-1 " "$WORK/rc/rystic-env"
+assert "cache-saves: with the cache's token and URL" grep -qxF 'cache=tok url=https://results.example/ other=unset' "$WORK/rc/rystic-cache-env"
+assert "cache-saves: says how long it took" grep -qE '^rystic-action: saved the build cache in [0-9]+ s$' <<<"$out"
+assert "cache-saves: the file goes" [ ! -e "$CACHE_ENV" ]
+cache_case cache-fails "$READ_ONLY" RUNNER_ENVIRONMENT=github-hosted FAKE_BUILD_EXIT=3
+assert "cache-fails: passes" [ "$rc" = 0 ]
+assert "cache-fails: warns" grep -qF '::warning title=rystic-action::the build cache was not saved (rystic compose build exited 3)' <<<"$out"
+assert "cache-fails: the file goes" [ ! -e "$CACHE_ENV" ]
+# Nothing to save: an up that saved the cache itself, as an older CLI's does,
+# one with no cache, a self-hosted runner, no token.
+cache_case cache-up-saved "$READ_ONLY      cache_to:"$'\n'"      - type=gha,mode=max,scope=rystic-web,ignore-error=true"$'\n' RUNNER_ENVIRONMENT=github-hosted
+cache_case cache-no-cache $'services:\n  web:\n    image: web\n' RUNNER_ENVIRONMENT=github-hosted
+cache_case cache-self-hosted "$READ_ONLY" RUNNER_ENVIRONMENT=self-hosted
+for c in cache-up-saved cache-no-cache cache-self-hosted; do
+  STATE_OF=rystic-compose-up-state
+  assert "$c: builds nothing" [ ! -e "$WORK/rc/rystic-args" ]
+  assert "$c: the file goes" [ ! -e "$CACHE_ENV" ]
+done
+unset STATE_OF
+printf '%s' "$READ_ONLY" >"$RC_OVERLAY"
+rm -f "$WORK/rc/"* "$CACHE_ENV"
+SUB='cache' STATE_OF=rystic-compose-up-state run_case cache-no-token "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=github-hosted
+assert "cache-no-token: passes" [ "$rc" = 0 ]
+assert "cache-no-token: builds nothing" [ ! -e "$WORK/rc/rystic-args" ]
+printf '%s\n' ACTIONS_RUNTIME_TOKEN=tok >"$WORK/state-compose-only/vars/build_cache_env"
+SUB='cache' STATE_OF=compose-only run_case cache-compose-file "$FC" "$RC_OUT" RUNNER_ENVIRONMENT=github-hosted
+assert "cache-compose-file: passes" [ "$rc" = 0 ]
+assert "cache-compose-file: builds nothing" [ ! -e "$WORK/rc/rystic-args" ]
+assert "cache-compose-file: the file goes" [ ! -e "$WORK/state-compose-only/vars/build_cache_env" ]
+rm -f "$WORK/rc/"* "$RC_OVERLAY"
+: >"$RC_OVERLAY"
 SUB='logs' STATE_OF=rystic-compose-up-state run_case rystic-compose-logs "$FC" "$RC_OUT"
 assert "rystic-compose-logs: passes" [ "$rc" = 0 ]
 assert "rystic-compose-logs: lists the services" grep -qx 'compose ps -a' "$WORK/rc/rystic-args"

@@ -35,6 +35,9 @@
 #   post      with post-results, sends them, the end of the test's output and
 #             the run's length to the Shipyard GitHub App over the job's OIDC
 #             token; a failure is a warning, never a failed run
+#   cache     on a GitHub-hosted runner, saves the build cache up only read,
+#             with the token the second cache step saved; a failure is a
+#             warning, never a failed run
 #
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
@@ -767,7 +770,8 @@ cmd_up_rystic_compose() {
     pin=(--no-digest)
   fi
   : >"$STATE/up-started"
-  (build_cache_env && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
+  # up only reads the build cache; cache saves it once the results are out.
+  (build_cache_env && export RYSTIC_BUILD_CACHE=read && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
@@ -794,6 +798,28 @@ build_cache_env() {
     [[ $line == *=* && " $BUILD_CACHE_VARS " == *" $k "* && -n $v ]] && export "$k=$v"
   done <<<"$BUILD_CACHE_LINES"
   return 0
+}
+
+# cmd_cache: saves the build cache rystic compose up only read, with
+# rystic compose build, which rebuilds from the runner's own layers and
+# exports them. An up that saved the cache itself, as an older CLI's does,
+# leaves nothing to save. The token file goes in every case.
+cmd_cache() {
+  local overlay start rc=0
+  build_cache_take
+  [ -n "$BUILD_CACHE_LINES" ] && rystic_compose_ran || return 0
+  overlay=$(dirname "$(state_get file)")/.rystic/docker-compose.yaml
+  grep -q 'type=gha,scope=' "$overlay" && ! grep -q 'type=gha,mode=max' "$overlay" || return 0
+  workdir
+  export COMPOSE_PROJECT_NAME
+  COMPOSE_PROJECT_NAME=$(state_get project)
+  start=$(now_ms)
+  (build_cache_env && rystic compose build) || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "::warning title=rystic-action::the build cache was not saved (rystic compose build exited $rc), so the next run builds with an older cache or none"
+    return 0
+  fi
+  note "saved the build cache in $((($(now_ms) - start) / 1000)) s"
 }
 
 # rystic_compose_ran: rystic compose up got as far as writing its overlay.
@@ -1361,7 +1387,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post) "cmd_$1" ;;
+  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post | cache) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post" ;;
+  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post|cache" ;;
 esac

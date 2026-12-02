@@ -43,7 +43,7 @@ The job fails when the test command fails.
    - A `stack-file` with `rystic up`.
    - A `compose-file` with `docker compose up --wait --build`.
 
-   Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names. On a GitHub-hosted runner, `rystic compose` builds each app wired to the simulators with [GitHub's cache](https://docs.docker.com/build/cache/backends/gha/), so a build whose inputs are unchanged reuses the layers an earlier run on the branch or the default branch built. A self-hosted runner builds with no cache.
+   Both Compose ways rebuild your `build:` images every run, so changes to your code are always built in. Teardown removes the images it built under the run's own project names. On a GitHub-hosted runner, `rystic compose` builds each app wired to the simulators with [GitHub's cache](https://docs.docker.com/build/cache/backends/gha/), so a build whose inputs are unchanged reuses the layers an earlier run on the branch or the default branch built. The stack starts without waiting to save the cache: the action saves it as its last step. A self-hosted runner builds with no cache.
 5. On a pull request, fetches the base commit (`git fetch --no-tags --depth=1 origin <base sha>`), which `actions/checkout`'s default depth leaves out, so `rystic compose scenarios` can tell whether the pull request changes your app. It is best effort: a fetch that fails is a notice in the log and never fails the run, and a push runs no fetch.
    Then, with `rystic compose`, it looks up [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) and writes them to `.rystic/baseline.json` for `rystic compose scenarios` to compare with.
 6. Starts your app with `start` in the background, then waits for `wait-for` to answer.
@@ -51,6 +51,7 @@ The job fails when the test command fails.
 8. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
    On a push, or a pull request from the repository itself, it keeps the run's scenario results as [the baseline](#scenarios-compared-with-the-base-commit) for later pull requests.
 9. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which completes its check and posts a pull request comment.
+10. On a GitHub-hosted runner with `rystic compose`, once the stack started, saves the build cache for the next run, unless the run was cancelled. It rebuilds from the layers the runner already holds, so it mostly uploads them to GitHub's cache; a failed save is a warning, never a failed run.
 
 ## The credential
 
