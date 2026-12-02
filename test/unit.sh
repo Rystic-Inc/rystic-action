@@ -311,6 +311,16 @@ assert "rystic-compose-up: runs rystic compose --frozen up, detached and built" 
 assert "rystic-compose-up: in the working directory, under the run's own project, with the token alone" \
   grep -qxF "pwd=$WORK/app project=rystic-42-test-1 license=unset token=$FAKE_TOKEN" "$WORK/rc/rystic-env"
 assert "rystic-compose-up: the overlay is there" [ -f "$WORK/app/.rystic/docker-compose.yaml" ]
+# Unset, wait-timeout is 300 s everywhere it is read: Shipyard's setup waits the same.
+expect_ok rystic-compose-up-default-state "$T" "$APP" INPUT_WAIT_TIMEOUT= GITHUB_RUN_ID=42 GITHUB_JOB=test GITHUB_RUN_ATTEMPT=1
+assert "rystic-compose-up-default: check saves 300 for up and wait" [ "$(cat "$WORK/state-rystic-compose-up-default-state/vars/INPUT_WAIT_TIMEOUT")" = 300 ]
+rm -f "$WORK/rc/rystic-args"
+STATE_OF=rystic-compose-up-default-state SUB='up' run_case rystic-compose-up-default "$T" INPUT_WAIT_TIMEOUT= "$FC" "$RC_OUT"
+assert "rystic-compose-up-default: passes" [ "$rc" = 0 ]
+assert "rystic-compose-up-default: waits 300 s" grep -qx 'compose --frozen up -d --build --wait-timeout 300' "$WORK/rc/rystic-args"
+assert "action.yml: wait-timeout defaults to 300" bash -c 'grep -A3 "^  wait-timeout:" "$1/action.yml" | grep -qx "    default: '"'300'"'"' _ "$ROOT"
+assert "README: wait-timeout defaults to 300" grep -qF '| `wait-timeout` | no | `300` |' "$ROOT/README.md"
+assert "rystic-action.sh: wait-timeout defaults to 300" grep -qx 'WAIT_TIMEOUT_DEFAULT=300' "$ROOT/scripts/rystic-action.sh"
 assert "rystic-compose-up: no build cache without the cache step" grep -qx 'cache=unset url=unset other=unset' "$WORK/rc/rystic-cache-env"
 # The cache step's token and URLs reach rystic compose up on a hosted runner alone, and nothing else in the file does.
 CACHE_ENV=$WORK/state-rystic-compose-up-state/vars/build_cache_env
