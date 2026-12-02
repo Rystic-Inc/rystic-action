@@ -385,7 +385,7 @@ cache_up cache-saves "$READ_ONLY"
 # A command in run that rewrites the overlay, with no token, leaves no cache in it.
 printf 'services: {}\n' >"$RC_OVERLAY"
 mkdir -p "$WORK/runner-docker"
-printf '%s\n' '{"auths":{"ghcr.io":{"auth":"eA=="},"registry.rystic.ai":{"auth":"eQ=="}},"credsStore":"desktop"}' >"$WORK/runner-docker/config.json"
+printf '%s\n' '{"auths":{"ghcr.io":{"auth":"eA=="},"registry.rystic.ai":{"auth":"eQ=="}},"credsStore":"desktop","currentContext":"desktop-linux"}' >"$WORK/runner-docker/config.json"
 cache_run cache-saves DOCKER_CONFIG="$WORK/runner-docker"
 assert "cache-saves: passes" [ "$rc" = 0 ]
 assert "cache-saves: checks with a build that saves nothing, then saves" \
@@ -395,7 +395,7 @@ assert "cache-saves: with the cache's token and URL" grep -qxF 'cache=tok url=ht
 assert "cache-saves: on up's overlay" cmp -s "$WORK/rc/rystic-build-overlay" <(printf '%s' "$READ_ONLY")
 assert "cache-saves: with the action's own Docker config" grep -qxF "docker_config=$WORK/state-rystic-compose-up-state/docker-config" "$WORK/rc/rystic-build-env"
 assert "cache-saves: holding the runner's logins but Rystic's, and no credential store" \
-  jq -e '.auths | keys == ["ghcr.io"]' "$WORK/rc/rystic-build-config"
+  jq -e '(.auths | keys == ["ghcr.io"]) and .credsStore == null and .currentContext == null' "$WORK/rc/rystic-build-config"
 assert "cache-saves: the config goes after" [ ! -e "$WORK/state-rystic-compose-up-state/docker-config" ]
 assert "cache-saves: says how long it took" grep -qE '^rystic-action: saved the build cache in [0-9]+ s$' <<<"$out"
 assert "cache-saves: the file goes" [ ! -e "$CACHE_ENV" ]
@@ -404,14 +404,25 @@ cache_run cache-changed FAKE_CHECK_OUT="${FAKE_CACHED_OUT/$'\#9 CACHED'/$'#9 DON
 assert "cache-changed: passes" [ "$rc" = 0 ]
 assert "cache-changed: saves nothing" grep -qx 'compose --progress plain build' "$WORK/rc/rystic-args"
 assert "cache-changed: says why" grep -qF 'rystic-action: the build cache was not saved: a file start or run wrote changed what your images build from' <<<"$out"
+assert "cache-changed: names the step that ran again, and no other" bash -c 'grep -qxF "  [web 3/3] RUN npm ci" <<<"$1" && ! grep -qF "COPY package.json" <<<"$1"' _ "$out"
+# One service builds with no name in its steps; ADD of a URL checks it again
+# in a vertex of its own beside the cached one.
+cache_run cache-one-service FAKE_CHECK_OUT=$'#5 [2/3] COPY a.txt /a\n#5 CACHED\n#6 [3/3] RUN make\n#6 CACHED\n'
+assert "cache-one-service: saves" grep -qx 'compose build' "$WORK/rc/rystic-args"
+cache_run cache-add-url FAKE_CHECK_OUT=$'#10 [web 2/3] ADD https://example.com/a /a\n#10 DONE 0.5s\n#11 [web 2/3] ADD https://example.com/a /a\n#11 CACHED\n'
+assert "cache-add-url: saves" grep -qx 'compose build' "$WORK/rc/rystic-args"
+cache_run cache-add-url-changed FAKE_CHECK_OUT=$'#10 [web 2/3] ADD https://example.com/a /a\n#10 DONE 0.5s\n#11 [web 2/3] ADD https://example.com/a /a\n#11 DONE 0.1s\n'
+assert "cache-add-url-changed: saves nothing" bash -c '! grep -qx "compose build" "$1"' _ "$WORK/rc/rystic-args"
 assert "cache-changed: the config goes" [ ! -e "$WORK/state-rystic-compose-up-state/docker-config" ]
 # A log with no step it can read is not taken as unchanged.
 cache_run cache-no-steps FAKE_CHECK_OUT=$'#1 [internal] load build definition\n#1 DONE 0.0s\n'
 assert "cache-no-steps: saves nothing" grep -qx 'compose --progress plain build' "$WORK/rc/rystic-args"
+assert "cache-no-steps: says so" grep -qF 'the build that checks it showed no COPY, ADD or RUN step' <<<"$out"
 cache_run cache-check-fails FAKE_CHECK_EXIT=4
 assert "cache-check-fails: passes" [ "$rc" = 0 ]
 assert "cache-check-fails: saves nothing" grep -qx 'compose --progress plain build' "$WORK/rc/rystic-args"
 assert "cache-check-fails: warns" grep -qF '::warning title=rystic-action::the build cache was not saved (rystic compose build exited 4)' <<<"$out"
+assert "cache-check-fails: shows the build's own output" grep -qF '#9 [web 3/3] RUN npm ci' <<<"$out"
 cache_run cache-fails FAKE_BUILD_EXIT=3
 assert "cache-fails: passes" [ "$rc" = 0 ]
 assert "cache-fails: warns" grep -qF '::warning title=rystic-action::the build cache was not saved (rystic compose build exited 3)' <<<"$out"

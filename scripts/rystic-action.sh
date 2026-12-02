@@ -824,7 +824,7 @@ build_cache_env() {
 # from, a step runs again, and it saves nothing, so no such file reaches the
 # cache. The token file goes in every case.
 cmd_cache() {
-  local overlay start rc=0
+  local overlay start changed rc=0
   build_cache_take
   [ -n "$BUILD_CACHE_LINES" ] && [ -f "$STATE/up-overlay.yaml" ] && rystic_compose_ran || return 0
   workdir
@@ -835,9 +835,16 @@ cmd_cache() {
   COMPOSE_PROJECT_NAME=$(state_get project)
   start=$(now_ms)
   (build_cache_env && RYSTIC_BUILD_CACHE='read' rystic compose --progress plain build) >"$STATE/cache-check.log" 2>&1 || rc=$?
-  if [ "$rc" = 0 ] && ! build_all_cached "$STATE/cache-check.log"; then
+  if [ "$rc" != 0 ]; then
+    tail -n 20 "$STATE/cache-check.log"
+  elif ! changed=$(build_all_cached "$STATE/cache-check.log"); then
     rm -rf "$DOCKER_CONFIG"
-    note "the build cache was not saved: a file start or run wrote changed what your images build from; list such files, and .rystic, in .dockerignore"
+    if [ -z "$changed" ]; then
+      note "the build cache was not saved: the build that checks it showed no COPY, ADD or RUN step"
+    else
+      note "the build cache was not saved: a file start or run wrote changed what your images build from, so these steps ran again (list such files, and .rystic, in .dockerignore):"
+      printf '  %s\n' "$changed"
+    fi
     return 0
   fi
   [ "$rc" != 0 ] || (build_cache_env && rystic compose build) || rc=$?
@@ -850,12 +857,14 @@ cmd_cache() {
 }
 
 # build_all_cached LOG: a plain-progress build log has a COPY, ADD or RUN
-# step, and took every one from the cache.
+# step, and took each from the cache; it prints each step that ran again.
+# A step counts as cached when any of its vertices is, as ADD of a URL
+# checks the URL again in a vertex of its own.
 build_all_cached() {
   awk '
-    /^#[0-9]+ \[[^]]* [0-9]+\/[0-9]+\] (COPY|ADD|RUN) / { steps[$1] = 1 }
-    /^#[0-9]+ CACHED$/ { cached[$1] = 1 }
-    END { n = 0; for (s in steps) { n++; if (!(s in cached)) exit 1 } exit n == 0 }
+    /^#[0-9]+ \[([^]]* )?[0-9]+\/[0-9]+\] (COPY|ADD|RUN) / { h = substr($0, length($1) + 2); head[$1] = h; steps[h] = 1 }
+    /^#[0-9]+ CACHED$/ { if ($1 in head) cached[head[$1]] = 1 }
+    END { n = 0; bad = 0; for (h in steps) { n++; if (!(h in cached)) { print h; bad = 1 } } exit (n == 0 || bad) }
   ' "$1"
 }
 
