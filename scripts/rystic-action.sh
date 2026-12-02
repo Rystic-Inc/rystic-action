@@ -542,6 +542,24 @@ install_prerelease() {
   printf '%s\n' "$out"
 }
 
+# prerelease_config: rystic compose config's JSON, its errors in config.err.
+# Each variable it names as required and missing, which up's env files would
+# set, gets a placeholder for config alone, up to 32 and never one twice; one
+# rystic, docker or a proxy reads itself never does. Only the simulators'
+# image refs are read, and up interpolates its own values.
+prerelease_config() {
+  local placeholders=() name out
+  while :; do
+    out=$(env ${placeholders[@]+"${placeholders[@]}"} rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") &&
+      printf '%s' "$out" && return 0
+    name=$(sed -nE 's/.*required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value.*/\1/p' "$STATE/config.err" | head -n 1)
+    [ -n "$name" ] && [ "${#placeholders[@]}" -lt 32 ] && [[ " ${placeholders[*]-} " != *" $name=rystic-placeholder "* ]] || return 1
+    ! printf '%s' "$name" | grep -qiE '^(RYSTIC|DOCKER|COMPOSE|BUILDKIT|BUILDX)_|_PROXY$' || return 1
+    note "rystic compose config runs with a placeholder for $name, which the Compose files require and rystic compose up sets" >&2
+    placeholders+=("$name=rystic-placeholder")
+  done
+}
+
 # prerelease_images VERSION: loads the image of each simulator prerelease
 # build VERSION lists that the stack runs, tagged as each image rystic compose
 # starts for it, which up then starts by tag; down removes those tags. The
@@ -551,7 +569,7 @@ prerelease_images() {
   jq -e '(.simulators // []) | type == "array" and all(type == "object" and (.name | type == "string")
       and (.image | type == "string") and (.file | type == "string"))' "$manifest" >/dev/null 2>&1 ||
     die "the manifest of rystic $v lists a simulator it cannot read"
-  config=$(rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") || {
+  config=$(prerelease_config) || {
     cat "$STATE/config.err"
     die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
   }
@@ -571,6 +589,7 @@ prerelease_images() {
     [[ $name =~ ^[a-z0-9][a-z0-9-]*$ && $file =~ ^images/[a-z0-9][a-z0-9-]*\.tar\.gz$ && $image =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] ||
       die "the manifest of rystic $v lists a simulator it cannot place"
     [[ $refs =~ ^[A-Za-z0-9._/:@\ -]+$ ]] || die "rystic compose names an image for the $name simulator that docker cannot tag: $(one_line "$refs")"
+    [[ $refs != *rystic-placeholder* ]] || die "rystic compose names an image for the $name simulator from a placeholder: $(one_line "$refs")"
     for ref in $refs; do
       [[ $ref != *@* ]] || die "rystic compose pins $ref by digest, so the $name simulator of rystic $v cannot take its place"
     done

@@ -1673,6 +1673,60 @@ chmod +x "$WORK/fakepre/rystic-fails"
 cp "$WORK/fakepre/rystic" "$WORK/rystic.keep" && cp "$WORK/fakepre/rystic-fails" "$WORK/fakepre/rystic"
 pre_up_fails pre-up-config-fails 'rystic compose config failed'
 assert "pre-up-config-fails: shows what it said" grep -qF 'no such service' <<<"$out"
+# A config that wants a variable only up's env files set gets a placeholder
+# for it, config alone; up starts with the job's own environment.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "$*" >>"$FAKE_OUT/rystic-args"' \
+  'case " $* " in' \
+  '  *" config --format json "*)' \
+  '    for v in ${FAKE_REQUIRED:-}; do' \
+  '      [ -n "${!v:-}" ] || { echo "rystic: docker compose config: exit status 1" >&2' \
+  '        echo "error while interpolating services.web.command.[]: required variable $v is missing a value: Set $v" >&2; exit 1; }' \
+  '    done' \
+  '    cat "$FAKE_OUT/config.json" ;;' \
+  '  *" up "*) env | grep -E "^(BASE_URL|SIGNING_KEY)=" >>"$FAKE_OUT/up-env" || true ;;' \
+  'esac' >"$WORK/fakepre/rystic"
+rm -rf "$WORK/state-pre-up-required-check" "$WORK/pre/"*args "$WORK/pre/up-env" && cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-required-check"
+STATE_OF=pre-up-required-check SUB='up' run_case pre-up-required "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}" FAKE_REQUIRED='BASE_URL SIGNING_KEY'
+assert "pre-up-required: passes" [ "$rc" = 0 ]
+assert "pre-up-required: config once per variable it wants, then once more" [ "$(grep -c ' config --format json$' "$WORK/pre/rystic-args")" = 3 ]
+assert "pre-up-required: names each placeholder" bash -c 'grep -qF "BASE_URL" <<<"$1" && grep -qF "SIGNING_KEY" <<<"$1"' _ "$(grep -F 'placeholder' <<<"$out")"
+assert "pre-up-required: places the image" grep -qx "tag rystic-dev/stripe:$PRE_V registry.rystic.ai/stripe-twin:0.0.33" "$WORK/pre/docker-args"
+assert "pre-up-required: up never gets a placeholder" [ ! -s "$WORK/pre/up-env" ]
+# A variable rystic or docker reads itself never gets a placeholder.
+for v in RYSTIC_REGISTRY rystic_image_source DOCKER_HOST COMPOSE_PROFILES BUILDKIT_PROGRESS BUILDX_BUILDER HTTPS_PROXY no_proxy; do
+  rm -rf "$WORK/state-pre-up-refused-check" "$WORK/pre/"*args && cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-refused-check"
+  STATE_OF=pre-up-refused-check SUB='up' run_case "pre-up-refused $v" "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}" FAKE_REQUIRED="$v"
+  assert "pre-up-refused $v: fails as before" grep -qF 'rystic compose config failed' <<<"$out"
+  assert "pre-up-refused $v: no placeholder" bash -c '! grep -qF placeholder <<<"$1"' _ "$out"
+done
+# What a failed config printed never reaches the JSON read.
+cp "$WORK/fakepre/rystic" "$WORK/rystic-required.keep"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'echo "$*" >>"$FAKE_OUT/rystic-args"' \
+  'case " $* " in' \
+  '  *" config --format json "*) [ -n "${BASE_URL:-}" ] || { echo "warning: a line on stdout"; echo "required variable BASE_URL is missing a value" >&2; exit 1; }' \
+  '    cat "$FAKE_OUT/config.json" ;;' \
+  'esac' >"$WORK/fakepre/rystic"
+rm -rf "$WORK/state-pre-up-stdout-check" "$WORK/pre/"*args && cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-stdout-check"
+STATE_OF=pre-up-stdout-check SUB='up' run_case pre-up-stdout "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}" FAKE_REQUIRED=BASE_URL
+assert "pre-up-stdout: passes" [ "$rc" = 0 ]
+cp "$WORK/rystic-required.keep" "$WORK/fakepre/rystic"
+# An image ref that holds a placeholder is never tagged.
+jq '.services.pay.image = "rystic-placeholder/stripe-twin:0.0.33"' "$WORK/config.keep" >"$WORK/pre/config.json"
+rm -rf "$WORK/state-pre-up-ref-check" "$WORK/pre/"*args && cp -R "$WORK/state-pre-install-check" "$WORK/state-pre-up-ref-check"
+STATE_OF=pre-up-ref-check SUB='up' run_case pre-up-ref "$T" "${PRE_OIDC[@]}" "${PRE_PATH[@]}" FAKE_REQUIRED=BASE_URL
+assert "pre-up-ref: fails" [ "$rc" != 0 ]
+assert "pre-up-ref: names the placeholder" grep -qF 'rystic-placeholder/stripe-twin:0.0.33' <<<"$out"
+assert "pre-up-ref: tags nothing" bash -c '! grep -q "^tag " "$1" 2>/dev/null' _ "$WORK/pre/docker-args"
+cp "$WORK/config.keep" "$WORK/pre/config.json"
+# A variable config still wants with its placeholder set fails as before.
+printf '#!/usr/bin/env bash\necho "$*" >>"$FAKE_OUT/rystic-args"\necho "required variable BASE_URL is missing a value" >&2\nexit 1\n' >"$WORK/fakepre/rystic"
+pre_up_fails pre-up-required-repeats 'rystic compose config failed'
+assert "pre-up-required-repeats: asks config twice, no more" [ "$(grep -c ' config --format json$' "$WORK/pre/rystic-args")" = 2 ]
+printf '#!/usr/bin/env bash\necho "$*" >>"$FAKE_OUT/rystic-args"\necho "required variable V$(wc -l <"$FAKE_OUT/rystic-args" | tr -d " ") is missing a value" >&2\nexit 1\n' >"$WORK/fakepre/rystic"
+pre_up_fails pre-up-required-cap 'rystic compose config failed'
+assert "pre-up-required-cap: stops at the cap" [ "$(grep -c ' config --format json$' "$WORK/pre/rystic-args")" = 33 ]
 cp "$WORK/rystic.keep" "$WORK/fakepre/rystic"
 # With a stack-file or compose-file, a prerelease CLI runs released simulators, and says so.
 expect_ok pre-stack-file "$L" "$STACK" INPUT_RYSTIC_VERSION=$PRE_V
