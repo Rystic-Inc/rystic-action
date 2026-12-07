@@ -1,0 +1,4 @@
+version: 1
+# Runs on the schedule alone, so a pull request or a push skips.
+runs: every_6_hours
+services: {}

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The steps of the Rystic action, one subcommand per step of action.yml:
 #
-#   check     validates the inputs and the credential's shape, masks the
-#             credential, and saves the other inputs for the later steps
+#   check     ends the run, passing, with skip=true when rystic.yaml's runs
+#             key leaves out its trigger; else validates the inputs and the
+#             credential's shape, masks the credential, and saves the other
+#             inputs for the later steps
 #   started   with post-results, tells the Shipyard GitHub App the run has
 #             started, so its check shows in progress until post sends the
 #             results; a failure is a notice, never a failed run
@@ -183,6 +185,9 @@ oidc_token() {
 one_line() { printf '%s' "$1" | tr '\r\n' '  ' | head -c 500; }
 
 cmd_check() {
+  rm -f "$STATE/vars/workdir"
+  workdir
+  ! skip_run || return 0
   local lic tok credential=license tname='the token input' lname='the license input'
   lic=$(license_raw) tok=$(token)
   if from_env; then tname=RYSTIC_TOKEN lname=RYSTIC_LICENSE; fi
@@ -203,8 +208,90 @@ cmd_check() {
   fi
   [ "$credential" != license ] || cmd_check_license "$lic" "$lname"
 
-  workdir
   cmd_check_inputs "$credential"
+}
+
+# runs_setting: the top-level runs key of the stack-file, else of the
+# working directory's rystic.yaml (none with a compose-file), as =VALUE,
+# unquoted and without its comment; nothing when it is missing or null, and
+# !next when its value starts on the next line, a list item's too.
+runs_setting() {
+  local file=${INPUT_STACK_FILE:-rystic.yaml}
+  [ -n "${INPUT_STACK_FILE:-}" ] || [ -z "${INPUT_COMPOSE_FILE:-}" ] || return 0
+  [ -f "$file" ] || return 0
+  awk -v q="'" -v bom="$(printf '\357\273\277')" '
+    NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
+    { sub(/\r$/, "") }
+    pending { if ($0 ~ /^[[:space:]]*(#|$)/) next; print ($0 ~ /^([[:space:]]|-[[:space:]]|-$)/ ? "!next" : ""); exit }
+    $0 ~ "^(runs|\"runs\"|" q "runs" q ")[[:space:]]*:" {
+      v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v); sub(/^#.*$/, "", v); sub(/[[:space:]]+$/, "", v)
+      if (v == "") { pending = 1; next }
+      if (v ~ /^(null|Null|NULL|~)$/) exit
+      if (v ~ /^".*"$/ || (substr(v, 1, 1) == q && substr(v, length(v)) == q && length(v) > 1)) v = substr(v, 2, length(v) - 2)
+      print "=" v; exit
+    }' "$file"
+}
+
+# tick_hour: the UTC hour of the schedule tick this run is for: the latest
+# time at or before now that the event's cron names, so a late start keeps
+# its tick's hour; the hour now when the cron is not one minute and hours.
+tick_hour() {
+  local now=${RYSTIC_ACTION_UTC_TIME:-$(date -u +%H:%M)} cron m h rest item lo hi step x t best=-1 last=-1 hours=()
+  t=$((10#${now%%:*} * 60 + 10#${now#*:}))
+  cron=$(jq -r '.schedule // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || cron=''
+  read -r m h rest <<<"$cron"
+  if [[ ${m:-} =~ ^[0-9]{1,2}$ ]] && [ -n "${h:-}" ]; then
+    for item in ${h//,/ }; do
+      step=1
+      [[ $item != */* ]] || { step=${item#*/}; item=${item%/*}; }
+      case $item in
+        '*') lo=0 hi=23 ;;
+        *-*) lo=${item%-*} hi=${item#*-} ;;
+        *) lo=$item hi=$item; [ "$step" = 1 ] || hi=23 ;;
+      esac
+      [[ $lo =~ ^[0-9]+$ && $hi =~ ^[0-9]+$ && $step =~ ^[1-9][0-9]*$ ]] || { hours=(); break; }
+      for ((x = 10#$lo; x <= 10#$hi && x < 24; x += 10#$step)); do hours+=("$x"); done
+    done
+  fi
+  [ "${#hours[@]}" -gt 0 ] || { echo $((t / 60)); return; }
+  for x in "${hours[@]}"; do
+    [ $((x * 60 + 10#$m)) -gt "$t" ] || [ "$x" -le "$best" ] || best=$x
+    [ "$x" -le "$last" ] || last=$x
+  done
+  if [ "$best" -ge 0 ]; then echo "$best"; else echo "$last"; fi
+}
+
+# skip_run: the run's trigger is not one rystic.yaml's runs key chooses, so
+# the run ends here, passing, with skip=true and a note, before it asks for
+# a credential. every_pr (also no key) runs pull requests and pushes,
+# every_6_hours each schedule tick, nightly the tick set from 06:00 to 11:59
+# UTC; any other trigger, such as workflow_dispatch, always runs.
+skip_run() {
+  local set runs='' event=${GITHUB_EVENT_NAME:-} hour why=''
+  set=$(runs_setting)
+  [ "$set" != '!next' ] || die "rystic.yaml: write runs: and its value on one line, such as runs: nightly"
+  if [[ $set == =* ]]; then runs=${set#=}; else runs=every_pr; fi
+  case $runs in
+    every_pr | every_6_hours | nightly) ;;
+    *) die "runs: $runs is not one of every_pr, every_6_hours or nightly, in rystic.yaml" ;;
+  esac
+  case $event in
+    pull_request | pull_request_target | push) [ "$runs" = every_pr ] || why="it runs on a schedule, not on $event" ;;
+    schedule)
+      hour=$(tick_hour)
+      if [ "$runs" = every_pr ]; then
+        why='it runs on pull requests and pushes, not on a schedule'
+      elif [ "$runs" = nightly ] && { [ "$hour" -lt 6 ] || [ "$hour" -ge 12 ]; }; then
+        why="it runs once a day, on the tick set from 06:00 to 11:59 UTC, not the $(printf '%02d' "$hour"):xx tick"
+      fi
+      ;;
+  esac
+  [ -n "$why" ] || return 1
+  note "skipped: rystic.yaml sets runs: $runs, so $why"
+  echo "::notice title=rystic-action::Skipped: rystic.yaml sets runs: $runs, so $why. Edit runs in rystic.yaml to change when Rystic runs."
+  [ -z "${GITHUB_OUTPUT:-}" ] || echo 'skip=true' >>"$GITHUB_OUTPUT"
+  [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
+    printf '**Rystic skipped this run:** %s sets %s, so %s.\n' "\`rystic.yaml\`" "\`runs: $runs\`" "$why" >>"$GITHUB_STEP_SUMMARY" || true
 }
 
 cmd_check_license() {

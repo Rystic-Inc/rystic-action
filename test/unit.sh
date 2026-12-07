@@ -287,6 +287,119 @@ expect_fail rystic-compose-strict 'strict applies to a stack-file' "$T" "$APP" I
 expect_ok stack-file-beside-rystic-yaml "$T" "$APP" INPUT_STACK_FILE=rystic.yaml
 assert "stack-file-beside-rystic-yaml: keeps the stack mode" grep -qx stack "$WORK/state-stack-file-beside-rystic-yaml/vars/mode"
 
+# --- the run frequency: rystic.yaml's runs key ----------------------------------
+# runs_yaml DIR LINE: a rystic.yaml in DIR with LINE at its top level.
+runs_yaml() { mkdir -p "$1" && printf 'version: 1\n%s\nservices: {}\n' "$2" >"$1/rystic.yaml"; }
+# runs_case NAME DIR EVENT TIME VAR=VALUE...: check for a run started by EVENT
+# at TIME UTC (HH, or HH:MM) in DIR, with a step output file of its own.
+runs_case() {
+  local name=$1 dir=$2 event=$3 time=$4
+  shift 4
+  [[ $time == *:* ]] || time=$time:00
+  rm -f "$WORK/output-$name"
+  run_case "$name" "$T" INPUT_WORKING_DIRECTORY="$dir" GITHUB_EVENT_NAME="$event" RYSTIC_ACTION_UTC_TIME="$time" \
+    GITHUB_OUTPUT="$WORK/output-$name" "$@"
+}
+# expect_runs NAME DIR EVENT TIME VAR=VALUE...: the run goes on, with no skip output.
+expect_runs() {
+  runs_case "$@"
+  if [ "$rc" = 0 ] && grep -qF 'inputs ok' <<<"$out" && ! grep -qx 'skip=true' "$WORK/output-$1" 2>/dev/null; then
+    pass "$1: runs"
+  else fail "$1: want a run, got exit $rc: $out"; fi
+}
+# expect_skips NAME DIR EVENT TIME VAR=VALUE...: the run ends at check, passing,
+# saying so, with skip=true, and saving no state for a later step.
+expect_skips() {
+  runs_case "$@"
+  if [ "$rc" = 0 ] && grep -qx 'skip=true' "$WORK/output-$1" 2>/dev/null && grep -qF '::notice title=rystic-action::' <<<"$out" &&
+    ! grep -qF 'inputs ok' <<<"$out" && [ ! -e "$WORK/state-$1/vars/mode" ]; then
+    pass "$1: skips"
+  else fail "$1: want a skip, got exit $rc: $out"; fi
+}
+R=$WORK/runs
+runs_yaml "$R/none" '# runs: nightly'
+runs_yaml "$R/every-pr" 'runs: every_pr'
+runs_yaml "$R/six" 'runs: every_6_hours'
+runs_yaml "$R/nightly" 'runs: nightly'
+runs_yaml "$R/quoted" 'runs: "nightly"   # once a day'
+runs_yaml "$R/single" "runs: 'every_6_hours'"
+runs_yaml "$R/null" 'runs: null'
+runs_yaml "$R/typo" 'runs: nighlty'
+runs_yaml "$R/nested" $'gateway:\n  runs: nightly'
+# No key, or a null one, is every PR: what an install had before the key.
+for d in none null nested; do
+  expect_runs "runs-$d-pull-request" "$R/$d" pull_request 13
+  expect_runs "runs-$d-push" "$R/$d" push 13
+  expect_skips "runs-$d-schedule" "$R/$d" schedule 7
+done
+expect_runs runs-every-pr-pull-request "$R/every-pr" pull_request 7
+expect_runs runs-every-pr-pull-request-target "$R/every-pr" pull_request_target 7
+expect_runs runs-every-pr-push "$R/every-pr" push 7
+expect_skips runs-every-pr-schedule "$R/every-pr" schedule 7
+for h in 00 06 13 18 23; do expect_runs "runs-six-schedule-$h" "$R/six" schedule $h; done
+expect_runs runs-single-schedule "$R/single" schedule 1
+expect_skips runs-six-pull-request "$R/six" pull_request 7
+expect_skips runs-six-push "$R/six" push 7
+# Nightly runs the tick that starts from 06:00 to 11:59 UTC.
+for h in 06 07 11; do expect_runs "runs-nightly-schedule-$h" "$R/nightly" schedule $h; done
+for h in 00 05 12 18 23; do expect_skips "runs-nightly-schedule-$h" "$R/nightly" schedule $h; done
+expect_runs runs-quoted-schedule "$R/quoted" schedule 9
+expect_skips runs-quoted-schedule-noon "$R/quoted" schedule 12
+expect_skips runs-nightly-pull-request "$R/nightly" pull_request 7
+expect_skips runs-nightly-push "$R/nightly" push 7
+# Started by hand, or by anything else, it runs whatever the setting.
+expect_runs runs-nightly-dispatch "$R/nightly" workflow_dispatch 13
+expect_runs runs-six-dispatch "$R/six" workflow_dispatch 13
+# A skip needs no credential: a fork's pull request gets none.
+expect_skips runs-nightly-pull-request-no-credential "$R/nightly" pull_request 7 INPUT_TOKEN=
+assert "runs-nightly-pull-request-no-credential: names the setting and the trigger" grep -qF 'runs: nightly' <<<"$out"
+# The summary says why, for the job's page.
+runs_case runs-nightly-summary "$R/nightly" push 7 GITHUB_STEP_SUMMARY="$WORK/summary-runs"
+assert "runs-nightly-summary: the job summary says it skipped" grep -qF 'skipped' "$WORK/summary-runs"
+expect_fail runs-typo 'runs: nighlty is not one of every_pr, every_6_hours or nightly' "$T" INPUT_WORKING_DIRECTORY="$R/typo" GITHUB_EVENT_NAME=pull_request
+# The stack-file holds the key when it is set.
+mkdir -p "$R/stack" && touch "$R/stack/rystic.yaml"
+runs_yaml "$R/stack/sub" 'runs: nightly'
+expect_skips runs-stack-file "$R/stack" pull_request 7 INPUT_STACK_FILE=sub/rystic.yaml
+# A compose-file run reads no runs key, even from a rystic.yaml beside it.
+mkdir -p "$R/compose" && touch "$R/compose/compose.yaml"
+expect_runs runs-compose-file "$R/compose" pull_request 7 INPUT_COMPOSE_FILE=compose.yaml
+runs_yaml "$R/compose-beside" 'runs: nightly' && touch "$R/compose-beside/compose.yaml"
+expect_runs runs-compose-beside-rystic-yaml "$R/compose-beside" pull_request 7 INPUT_COMPOSE_FILE=compose.yaml
+# YAML's other ways of writing the key are read, or refused naming runs; never every PR unsaid.
+printf '\357\273\277runs: every_6_hours\nversion: 1\nservices: {}\n' >"$WORK/bom.yaml" && mkdir -p "$R/bom" && mv "$WORK/bom.yaml" "$R/bom/rystic.yaml"
+expect_skips runs-bom-pull-request "$R/bom" pull_request 7
+for v in Null NULL '~'; do runs_yaml "$R/null-$v" "runs: $v"; expect_runs "runs-null-$v-pull-request" "$R/null-$v" pull_request 7; done
+runs_yaml "$R/next-line" $'runs:\n  nightly'
+expect_fail runs-next-line 'write runs: and its value on one line' "$T" INPUT_WORKING_DIRECTORY="$R/next-line" GITHUB_EVENT_NAME=pull_request
+runs_yaml "$R/list" $'runs:\n- nightly'
+expect_fail runs-list 'write runs: and its value on one line' "$T" INPUT_WORKING_DIRECTORY="$R/list" GITHUB_EVENT_NAME=pull_request
+runs_yaml "$R/block" $'runs: >-\n  nightly'
+expect_fail runs-block-scalar 'runs: >- is not one of every_pr, every_6_hours or nightly' "$T" INPUT_WORKING_DIRECTORY="$R/block" GITHUB_EVENT_NAME=pull_request
+runs_yaml "$R/empty" 'runs: ""'
+expect_fail runs-empty-string 'runs:  is not one of' "$T" INPUT_WORKING_DIRECTORY="$R/empty" GITHUB_EVENT_NAME=pull_request
+# check reads its own working-directory, never one an earlier use in the job saved.
+mkdir -p "$WORK/state-runs-stale-workdir/vars" && printf '%s' "$R/none" >"$WORK/state-runs-stale-workdir/vars/workdir"
+STATE_OF=runs-stale-workdir expect_skips runs-stale-workdir "$R/six" pull_request 7
+# Nightly runs the tick the schedule set from 06:00 to 11:59 UTC, however late it starts.
+EV=$WORK/runs-events && mkdir -p "$EV"
+for c in '58 5,11,17,23 * * *' '17 */6 * * *' '23 2,8,14,20 * * *' '0 3-23/6 * * *' '0 0/6 * * *'; do
+  jq -n --arg c "$c" '{schedule: $c}' >"$EV/${c//[^0-9a-z]/_}.json"
+done
+ev() { printf 'GITHUB_EVENT_PATH=%s/%s.json' "$EV" "${1//[^0-9a-z]/_}"; }
+expect_skips runs-cron-late-0558 "$R/nightly" schedule 06:03 "$(ev '58 5,11,17,23 * * *')"
+expect_runs runs-cron-1158 "$R/nightly" schedule 11:59 "$(ev '58 5,11,17,23 * * *')"
+expect_runs runs-cron-late-1158 "$R/nightly" schedule 12:40 "$(ev '58 5,11,17,23 * * *')"
+expect_skips runs-cron-1758 "$R/nightly" schedule 18:01 "$(ev '58 5,11,17,23 * * *')"
+expect_runs runs-cron-step-0617 "$R/nightly" schedule 06:20 "$(ev '17 */6 * * *')"
+expect_skips runs-cron-step-0017-late "$R/nightly" schedule 06:10 "$(ev '17 */6 * * *')"
+expect_runs runs-cron-step-late "$R/nightly" schedule 12:10 "$(ev '17 */6 * * *')"
+expect_runs runs-cron-list-0823 "$R/nightly" schedule 08:30 "$(ev '23 2,8,14,20 * * *')"
+expect_skips runs-cron-list-0223-late "$R/nightly" schedule 08:10 "$(ev '23 2,8,14,20 * * *')"
+expect_skips runs-cron-list-2023-wrap "$R/nightly" schedule 01:00 "$(ev '23 2,8,14,20 * * *')"
+expect_runs runs-cron-range-0900 "$R/nightly" schedule 10:00 "$(ev '0 3-23/6 * * *')"
+expect_runs runs-cron-zero-step "$R/nightly" schedule 06:00 "$(ev '0 0/6 * * *')"
+
 # A rystic that records how it was called, in place of the CLI.
 mkdir -p "$WORK/fakecompose"
 printf '%s\n' '#!/usr/bin/env bash' \
