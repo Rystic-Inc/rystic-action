@@ -68,8 +68,8 @@ inputs:
 
 outputs:
   outcome:
-    description: passed, failed or cancelled.
-    value: ${{ steps.report.outputs.outcome }}
+    description: passed, failed or cancelled; skipped when rystic.yaml's runs key leaves out the run's trigger.
+    value: ${{ steps.check.outputs.skip == 'true' && 'skipped' || steps.report.outputs.outcome }}
   failing-step:
     description: The first step that did not succeed (install, login, up, start or run), or empty when the run passed.
     value: ${{ steps.report.outputs.failing-step }}
@@ -77,6 +77,8 @@ outputs:
     description: The path of the run's results.json, also uploaded as the artifact <logs name>-results.
     value: ${{ steps.report.outputs.results }}
 
+# check ends the run when rystic.yaml's runs key leaves out its trigger: the
+# skip output then passes over every later step, so nothing reaches Rystic.
 # check saves the inputs for the later steps, and only login and up use the
 # license or token; with neither, login trades the job's OIDC token for a key.
 # post gets them only to leave them out of the test output it sends.
@@ -111,21 +113,25 @@ runs:
     # a failed send is a notice, never a failed test run.
     - name: Tell Shipyard the run started
       id: started
+      if: steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" started'
     # A failed clean-up leaves the disk as it is, never a failed test run.
     - name: Free disk space
       id: disk
+      if: steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" disk'
     - name: Install the Rystic CLI
       id: install
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" install'
     - name: Sign in to the Rystic registry
       id: login
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" login'
       env:
@@ -136,7 +142,7 @@ runs:
     # then builds the app's image reading GitHub's cache. Elsewhere there is none.
     - name: Save the GitHub build cache credentials
       id: cache
-      if: runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted' && steps.check.outputs.skip != 'true'
       continue-on-error: true
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       with:
@@ -150,6 +156,7 @@ runs:
           fs.writeFileSync(`${dir}/build_cache_env`, names.filter((n) => process.env[n]).map((n) => `${n}=${process.env[n]}\n`).join(''), { mode: 0o600 });
     - name: Start the simulators
       id: up
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" up'
       env:
@@ -158,12 +165,14 @@ runs:
     # Best effort: a pull request's base commit, for the CLI's diff; never fails.
     - name: Fetch the pull request's base commit
       id: base
+      if: steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
     # Best effort: the base commit's earlier scenario results, for the CLI to compare with.
     - name: Find the base commit's earlier results
       id: baseline
+      if: steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" baseline'
@@ -171,20 +180,22 @@ runs:
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
     - name: Start your app
       id: start
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" start'
     - name: Run your tests
       id: run
+      if: steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" test'
     - name: Collect the logs
       id: logs
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" logs'
     # A failed upload is an error in the log, never a failed test run.
     - name: Upload the logs
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -193,12 +204,12 @@ runs:
         if-no-files-found: ignore
         retention-days: 7
     - name: Stop your app and the simulators
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" down'
     - name: Write the results
       id: report
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" report'
       env:
@@ -208,7 +219,7 @@ runs:
         OUTCOME_START: ${{ steps.start.outcome }}
         OUTCOME_RUN: ${{ steps.run.outcome }}
     - name: Upload the results
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -219,7 +230,7 @@ runs:
     # Keeps a push's or a same-repository pull request's scenario results as its tree's baseline.
     - name: Keep the results as the baseline
       id: save
-      if: always() && steps.check.outcome == 'success'
+      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" save'
@@ -235,7 +246,7 @@ runs:
         overwrite: true
     # A failed post is a warning in the log, never a failed test run.
     - name: Send the results to Shipyard
-      if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true'
+      if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true' && steps.check.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" post'

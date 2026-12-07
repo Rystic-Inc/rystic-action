@@ -35,7 +35,7 @@ The job fails when the test command fails.
 
 ## What it does
 
-1. Checks the inputs and the credential's shape, and masks the credential in the log. With `post-results: true`, tells [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard) the run has started, so its check shows the run in progress. On a GitHub-hosted Linux runner, with `free-disk`, starts deleting the preinstalled toolchains a stack doesn't use, in the background; the stack waits for it before it builds only while the runner has under 10 GB free.
+1. Ends the run, passing, when [`rystic.yaml`'s `runs` key](#how-often-it-runs) leaves out what started it. Otherwise checks the inputs and the credential's shape, and masks the credential in the log. With `post-results: true`, tells [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard) the run has started, so its check shows the run in progress. On a GitHub-hosted Linux runner, with `free-disk`, starts deleting the preinstalled toolchains a stack doesn't use, in the background; the stack waits for it before it builds only while the runner has under 10 GB free.
 2. Installs the `rystic` CLI at `rystic-version`. It downloads the CLI with a Compose file too, so `start` and `run` can call `rystic`.
 3. With no credential set, trades the job's GitHub OIDC token for a short-lived key. Then logs Docker in to `registry.rystic.ai` with the credential.
 4. Starts the stack, one of three ways:
@@ -114,7 +114,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 
 | Output | What it holds |
 |---|---|
-| `outcome` | `passed`, `failed` or `cancelled`. Empty when the action refused its inputs. |
+| `outcome` | `passed`, `failed` or `cancelled`, or `skipped` when [`runs`](#how-often-it-runs) left the run out. Empty when the action refused its inputs. |
 | `failing-step` | The first step that did not succeed: `install`, `login`, `up` (the stack), `start` (your app) or `run` (your tests). Empty when the run passed. |
 | `results` | The path of the run's `results.json` on the runner. |
 
@@ -173,6 +173,31 @@ permissions:
   contents: read
   actions: read
 ```
+
+## How often it runs
+
+A top-level `runs` key in `rystic.yaml` (the `stack-file`, when you set one) chooses which runs go ahead. With a `compose-file`, every run goes ahead.
+
+| `runs` | Runs on |
+|---|---|
+| `every_pr`, or no key | `pull_request`, `pull_request_target` and `push` |
+| `every_6_hours` | each `schedule` tick |
+| `nightly` | the one `schedule` tick a day set from 06:00 to 11:59 UTC |
+
+Any other trigger, such as `workflow_dispatch`, always runs. A run `runs` leaves out ends at the action's first step: it passes in seconds, asks for no credential, installs nothing, tells Shipyard nothing, and says in its log and job summary which setting skipped it. Its `outcome` is `skipped`. A value other than these three fails the run and names them.
+
+For `every_6_hours` and `nightly`, the workflow needs a schedule whose ticks are 6 hours apart, beside its other triggers:
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 */6 * * *'
+```
+
+Any schedule with ticks 6 hours apart sets one tick a day from 06:00 to 11:59 UTC. `nightly` reads the tick's time from the cron that started the run, so a run GitHub starts late still counts as its own tick. Write `runs:` and its value on one line.
 
 ## A check and a comment from Shipyard
 
