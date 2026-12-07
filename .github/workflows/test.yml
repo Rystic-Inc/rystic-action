@@ -38,6 +38,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # First, so no earlier use left a CLI: its rystic.yaml runs on a schedule,
+      # so a pull request or a push ends at check, passing, with no credential.
+      - id: off-trigger
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: ./
+        with:
+          working-directory: test/fixture/runs-schedule
+          run: 'false'
+      - name: a trigger rystic.yaml leaves out skipped the run
+        if: steps.off-trigger.conclusion == 'success'
+        run: |
+          [ "$SKIP_OUTCOME" = skipped ] || { echo "::error::a run rystic.yaml leaves out reported $SKIP_OUTCOME, not skipped"; exit 1; }
+          [ ! -e "$RUNNER_TEMP/rystic-action/bin/rystic" ] || { echo "::error::a skipped run installed the CLI"; exit 1; }
+        env:
+          SKIP_OUTCOME: ${{ steps.off-trigger.outputs.outcome }}
       - id: no-license
         uses: ./
         continue-on-error: true
