@@ -5,6 +5,8 @@
 #             key leaves out its trigger; else validates the inputs and the
 #             credential's shape, masks the credential, and saves the other
 #             inputs for the later steps
+#   runs      check/action.yml's step: skip=true or skip=false as check
+#             decides, and nothing else, for the steps before the action
 #   started   with post-results, tells the Shipyard GitHub App the run has
 #             started, so its check shows in progress until post sends the
 #             results; a failure is a notice, never a failed run
@@ -235,8 +237,15 @@ runs_setting() {
 # tick_hour: the UTC hour of the schedule tick this run is for: the latest
 # time at or before now that the event's cron names, so a late start keeps
 # its tick's hour; the hour now when the cron is not one minute and hours.
+# Now is the time the job's first decision read, kept in the state for this
+# run attempt alone, so the check sub-action and the action's check decide alike.
 tick_hour() {
-  local now=${RYSTIC_ACTION_UTC_TIME:-$(date -u +%H:%M)} cron m h rest item lo hi step x t best=-1 last=-1 hours=()
+  local now run="${GITHUB_RUN_ID:-}.${GITHUB_RUN_ATTEMPT:-}" cron m h rest item lo hi step x t best=-1 last=-1 hours=()
+  now=$(state_get tick_time)
+  if [[ $now == "$run "* && ${now#* } =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then now=${now#* }; else
+    now=${RYSTIC_ACTION_UTC_TIME:-$(date -u +%H:%M)}
+    state_set tick_time "$run $now" || true
+  fi
   t=$((10#${now%%:*} * 60 + 10#${now#*:}))
   cron=$(jq -r '.schedule // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || cron=''
   read -r m h rest <<<"$cron"
@@ -261,11 +270,12 @@ tick_hour() {
   if [ "$best" -ge 0 ]; then echo "$best"; else echo "$last"; fi
 }
 
-# skip_run: the run's trigger is not one rystic.yaml's runs key chooses, so
-# the run ends here, passing, with skip=true and a note, before it asks for
-# a credential. every_pr (also no key) runs pull requests and pushes,
-# every_6_hours each schedule tick, nightly the tick set from 06:00 to 11:59
-# UTC; any other trigger, such as workflow_dispatch, always runs.
+# skip_run [quiet]: the run's trigger is not one rystic.yaml's runs key
+# chooses, so the run ends here, passing, with skip=true and a note (quiet:
+# no notice or summary), before it asks for a credential. every_pr (also no
+# key) runs pull requests and pushes, every_6_hours each schedule tick,
+# nightly the tick set from 06:00 to 11:59 UTC; any other trigger, such as
+# workflow_dispatch, always runs.
 skip_run() {
   local set runs='' event=${GITHUB_EVENT_NAME:-} hour why=''
   set=$(runs_setting)
@@ -288,10 +298,19 @@ skip_run() {
   esac
   [ -n "$why" ] || return 1
   note "skipped: rystic.yaml sets runs: $runs, so $why"
-  echo "::notice title=rystic-action::Skipped: rystic.yaml sets runs: $runs, so $why. Edit runs in rystic.yaml to change when Rystic runs."
   [ -z "${GITHUB_OUTPUT:-}" ] || echo 'skip=true' >>"$GITHUB_OUTPUT"
+  [ "${1:-}" != quiet ] || return 0
+  echo "::notice title=rystic-action::Skipped: rystic.yaml sets runs: $runs, so $why. Edit runs in rystic.yaml to change when Rystic runs."
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
     printf '**Rystic skipped this run:** %s sets %s, so %s.\n' "\`rystic.yaml\`" "\`runs: $runs\`" "$why" >>"$GITHUB_STEP_SUMMARY" || true
+}
+
+# cmd_runs: skip_run's decision alone, in the working-directory input, for
+# the steps a workflow puts before the action; of the state, it reads and
+# saves only tick_hour's time.
+cmd_runs() {
+  cd "${INPUT_WORKING_DIRECTORY:-.}" 2>/dev/null || die "working-directory ${INPUT_WORKING_DIRECTORY:-.}: no such directory"
+  skip_run quiet || { [ -z "${GITHUB_OUTPUT:-}" ] || echo 'skip=false' >>"$GITHUB_OUTPUT"; }
 }
 
 cmd_check_license() {
@@ -365,8 +384,11 @@ cmd_check_inputs() {
     die "logs-name may not hold \" : < > | * ? \\ / or a line break, which upload-artifact refuses: $INPUT_LOGS_NAME"
   fi
 
+  local tick
+  tick=$(state_get tick_time)
   rm -rf "$STATE"
   mkdir -p "$STATE" "$LOGS"
+  [ -z "$tick" ] || state_set tick_time "$tick"
   local name
   for name in $SAVED_INPUTS; do state_set "INPUT_$name" "$(eval "printf '%s' \"\${INPUT_$name:-}\"")"; done
   state_set workdir "$(pwd)"
@@ -1539,7 +1561,7 @@ post_payload() {
 
 docker_host
 case ${1:-} in
-  check | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post | cache) "cmd_$1" ;;
+  check | runs | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post | cache) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post|cache" ;;
+  *) die "usage: rystic-action.sh check|runs|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post|cache" ;;
 esac
