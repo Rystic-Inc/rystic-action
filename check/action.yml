@@ -1,0 +1,39 @@
+name: Rystic run check
+description: Say whether rystic.yaml's runs key runs this trigger, so the steps before the Rystic action can skip with it.
+author: Rystic, Inc.
+branding:
+  icon: layers
+  color: purple
+
+inputs:
+  working-directory:
+    description: The directory with rystic.yaml, as the Rystic action's working-directory.
+    required: false
+    default: '.'
+  stack-file:
+    description: The Rystic action's stack-file, when it sets one, which then holds the runs key.
+    required: false
+    default: ''
+  compose-file:
+    description: The Rystic action's compose-file, when it sets one; every trigger then runs.
+    required: false
+    default: ''
+
+outputs:
+  skip:
+    description: true when the Rystic action will skip this run, else false. Gate the steps before it on skip != 'true'.
+    value: ${{ steps.runs.outputs.skip }}
+
+# The Rystic action's own check decides; this step only reads that decision
+# early, with no credential, no install and no state for the action's steps.
+runs:
+  using: composite
+  steps:
+    - name: Check whether Rystic runs on this trigger
+      id: runs
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../scripts/rystic-action.sh" runs'
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_STACK_FILE: ${{ inputs.stack-file }}
+        INPUT_COMPOSE_FILE: ${{ inputs.compose-file }}

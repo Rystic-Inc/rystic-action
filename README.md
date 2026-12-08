@@ -199,6 +199,24 @@ on:
 
 Any schedule with ticks 6 hours apart sets one tick a day from 06:00 to 11:59 UTC. `nightly` reads the tick's time from the cron that started the run, so a run GitHub starts late still counts as its own tick. Write `runs:` and its value on one line.
 
+The steps before the action still run on a trigger `runs` leaves out. To skip them too, such as a toolchain setup or a build, add `Rystic-Inc/rystic-action/check@v1` after the checkout and gate them on its `skip` output. It reads the same `runs` key the action does, asks for no credential and installs nothing. Give it the action's `working-directory`, and its `stack-file` or `compose-file` when you set one:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - id: rystic-runs
+        uses: Rystic-Inc/rystic-action/check@v1
+      - uses: actions/setup-node@v6
+        if: steps.rystic-runs.outputs.skip != 'true'
+        with:
+          node-version: 22
+      - uses: Rystic-Inc/rystic-action@v1
+        with:
+          run: npm test
+```
+
+`skip` is `true` when the action will skip the run and `false` otherwise. Leave the action's own step ungated: on a skipped run it says why in the log and job summary, and its `outcome` is `skipped`.
+
 ## A check and a comment from Shipyard
 
 With the Shipyard GitHub App installed on the repository, `post-results: true` has the action tell the App when each run starts and send it the run's results at the end. The App shows a check named `Shipyard` on the commit, in progress from the run's start, and keeps one comment on the pull request, updated on each run. When the start cannot be sent, the log has a notice and the check appears once the results are in. The finished check shows whether the run passed, the step that failed, the end of the test output when the run did not pass, and the services your app reached that no simulator answered. The comment shows the steps and links to the check.

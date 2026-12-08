@@ -300,21 +300,35 @@ runs_case() {
   run_case "$name" "$T" INPUT_WORKING_DIRECTORY="$dir" GITHUB_EVENT_NAME="$event" RYSTIC_ACTION_UTC_TIME="$time" \
     GITHUB_OUTPUT="$WORK/output-$name" "$@"
 }
-# expect_runs NAME DIR EVENT TIME VAR=VALUE...: the run goes on, with no skip output.
+# step_agrees WANT NAME DIR EVENT TIME VAR=VALUE...: the check sub-action's
+# runs step, on the same inputs, says skip=WANT.
+step_agrees() {
+  local want=$1 name=$2
+  shift 2
+  SUB=runs runs_case "$name-step" "$@"
+  if [ "$rc" = 0 ] && [ "$(cat "$WORK/output-$name-step" 2>/dev/null)" = "skip=$want" ]; then
+    pass "$name: the runs step agrees"
+  else fail "$name: the runs step said exit $rc, $(cat "$WORK/output-$name-step" 2>/dev/null), not skip=$want: $out"; fi
+}
+# expect_runs NAME DIR EVENT TIME VAR=VALUE...: the run goes on, with no skip
+# output, and the runs step agrees.
 expect_runs() {
   runs_case "$@"
   if [ "$rc" = 0 ] && grep -qF 'inputs ok' <<<"$out" && ! grep -qx 'skip=true' "$WORK/output-$1" 2>/dev/null; then
     pass "$1: runs"
   else fail "$1: want a run, got exit $rc: $out"; fi
+  step_agrees false "$@"
 }
 # expect_skips NAME DIR EVENT TIME VAR=VALUE...: the run ends at check, passing,
-# saying so, with skip=true, and saving no state for a later step.
+# saying so, with skip=true, and saving no state for a later step; the runs
+# step agrees.
 expect_skips() {
   runs_case "$@"
   if [ "$rc" = 0 ] && grep -qx 'skip=true' "$WORK/output-$1" 2>/dev/null && grep -qF '::notice title=rystic-action::' <<<"$out" &&
     ! grep -qF 'inputs ok' <<<"$out" && [ ! -e "$WORK/state-$1/vars/mode" ]; then
     pass "$1: skips"
   else fail "$1: want a skip, got exit $rc: $out"; fi
+  step_agrees true "$@"
 }
 R=$WORK/runs
 runs_yaml "$R/none" '# runs: nightly'
@@ -399,6 +413,58 @@ expect_skips runs-cron-list-0223-late "$R/nightly" schedule 08:10 "$(ev '23 2,8,
 expect_skips runs-cron-list-2023-wrap "$R/nightly" schedule 01:00 "$(ev '23 2,8,14,20 * * *')"
 expect_runs runs-cron-range-0900 "$R/nightly" schedule 10:00 "$(ev '0 3-23/6 * * *')"
 expect_runs runs-cron-zero-step "$R/nightly" schedule 06:00 "$(ev '0 0/6 * * *')"
+
+# The check sub-action's runs step: check's decision as skip=true or skip=false,
+# with no other input, no notice or summary of its own, and no inputs saved.
+# decide_case NAME WANT DIR EVENT TIME VAR=VALUE...
+decide_case() {
+  local name=$1 want=$2
+  shift 2
+  rm -f "$WORK/summary-$name"
+  SUB=runs runs_case "$name" "$@" INPUT_RUN= INPUT_STRICT= INPUT_WAIT_TIMEOUT= GITHUB_STEP_SUMMARY="$WORK/summary-$name"
+  if [ "$rc" = 0 ] && [ "$(cat "$WORK/output-$name" 2>/dev/null)" = "skip=$want" ] && ! grep -qF '::notice' <<<"$out" &&
+    [ ! -s "$WORK/summary-$name" ] && [ ! -e "$WORK/state-$name/vars/mode" ] && [ ! -e "$WORK/state-$name/vars/workdir" ]; then
+    pass "$name: skip=$want"
+  else fail "$name: want skip=$want alone, got exit $rc, output $(cat "$WORK/output-$name" 2>/dev/null): $out"; fi
+}
+decide_case runs-step-none-pull-request false "$R/none" pull_request 13
+decide_case runs-step-none-schedule true "$R/none" schedule 7
+decide_case runs-step-six-push true "$R/six" push 7
+decide_case runs-step-six-schedule false "$R/six" schedule 13
+decide_case runs-step-nightly-late-tick true "$R/nightly" schedule 06:03 "$(ev '58 5,11,17,23 * * *')"
+decide_case runs-step-nightly-tick false "$R/nightly" schedule 12:40 "$(ev '58 5,11,17,23 * * *')"
+decide_case runs-step-nightly-dispatch false "$R/nightly" workflow_dispatch 13
+decide_case runs-step-stack-file true "$R/stack" pull_request 7 INPUT_STACK_FILE=sub/rystic.yaml
+decide_case runs-step-compose-file false "$R/compose-beside" pull_request 7 INPUT_COMPOSE_FILE=compose.yaml
+# It reads its own working-directory, never one an earlier use in the job saved.
+mkdir -p "$WORK/state-runs-step-stale/vars" && printf '%s' "$R/none" >"$WORK/state-runs-step-stale/vars/workdir"
+SUB=runs STATE_OF=runs-step-stale runs_case runs-step-stale "$R/six" pull_request 7
+assert "runs-step-stale: skips for its own rystic.yaml" grep -qx 'skip=true' "$WORK/output-runs-step-stale"
+# A cron with no tick hour reads the clock: the job's first decision keeps the
+# time it read, so the action's later check decides as the runs step did.
+jq -n '{schedule: "*/30 */6 * * *"}' >"$EV/half-hourly.json"
+for pair in 05:58/06:01 11:58/12:01; do
+  a=${pair%/*} b=${pair#*/}
+  SUB=runs runs_case "runs-step-clock-$a" "$R/nightly" schedule "$a" GITHUB_EVENT_PATH="$EV/half-hourly.json"
+  first=$(cat "$WORK/output-runs-step-clock-$a" 2>/dev/null)
+  STATE_OF="runs-step-clock-$a" runs_case "runs-step-clock-$b" "$R/nightly" schedule "$b" GITHUB_EVENT_PATH="$EV/half-hourly.json"
+  if grep -qx 'skip=true' "$WORK/output-runs-step-clock-$b" 2>/dev/null; then later=skip=true; else later=skip=false; fi
+  if [ "$rc" = 0 ] && [ "$first" = "$later" ]; then pass "runs-step-clock-$pair: the action decides as the runs step did ($first)"
+  else fail "runs-step-clock-$pair: the runs step said $first at $a, the action $later at $b, exit $rc: $out"; fi
+done
+# The kept time lasts the whole job, past a check that goes ahead and resets
+# the state, and only that job: another run's time is never read.
+HH="GITHUB_EVENT_PATH=$EV/half-hourly.json"
+SUB=runs runs_case runs-job-clock "$R/nightly" schedule 11:58 "$HH" GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=1
+STATE_OF=runs-job-clock runs_case runs-job-clock-first "$R/nightly" schedule 12:01 "$HH" GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=1
+STATE_OF=runs-job-clock runs_case runs-job-clock-second "$R/nightly" schedule 12:20 "$HH" GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=1
+if [ "$rc" = 0 ] && grep -qF 'inputs ok' <<<"$out"; then pass "runs-job-clock: a second use in the job decides as the first"
+else fail "runs-job-clock: a second use at 12:20 did not run as the runs step at 11:58 said: $out"; fi
+STATE_OF=runs-job-clock runs_case runs-job-clock-next-run "$R/nightly" schedule 13:00 "$HH" GITHUB_RUN_ID=8 GITHUB_RUN_ATTEMPT=1
+if grep -qx 'skip=true' "$WORK/output-runs-job-clock-next-run" 2>/dev/null; then pass "runs-job-clock: another run reads its own clock"
+else fail "runs-job-clock: a run at 13:00 read another run's 11:58: $out"; fi
+SUB=runs expect_fail runs-step-typo 'runs: nighlty is not one of every_pr, every_6_hours or nightly' INPUT_WORKING_DIRECTORY="$R/typo" GITHUB_EVENT_NAME=pull_request
+SUB=runs expect_fail runs-step-no-directory 'working-directory /nonexistent: no such directory' INPUT_WORKING_DIRECTORY=/nonexistent
 
 # A rystic that records how it was called, in place of the CLI.
 mkdir -p "$WORK/fakecompose"
