@@ -47,7 +47,7 @@ The job fails when the test command fails.
 5. On a pull request, fetches the base commit (`git fetch --no-tags --depth=1 origin <base sha>`), which `actions/checkout`'s default depth leaves out, so `rystic compose scenarios` can tell whether the pull request changes your app. It is best effort: a fetch that fails is a notice in the log and never fails the run, and a push runs no fetch.
    Then, with `rystic compose`, it looks up [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) and writes them to `.rystic/baseline.json` for `rystic compose scenarios` to compare with.
 6. Starts your app with `start` in the background, then waits for `wait-for` to answer.
-7. Runs `run`. Its exit status is the step's.
+7. Runs `run`. Its exit status is the step's. With `scenarios: true`, it then runs [your scenarios](#your-scenarios) in `rystic/scenarios/`, once that folder holds one.
 8. Always: writes the logs and uploads them as an artifact, stops your app, tears the stack down, then writes [the results](#the-results) and uploads them as a second artifact, whether the tests passed, failed or were cancelled. With `rystic compose`, teardown prints the gap report: each vendor host the stack refused, with the simulator to add, and each call a simulator doesn't support yet.
    On a push, or a pull request from the repository itself, it keeps the run's scenario results as [the baseline](#scenarios-compared-with-the-base-commit) for later pull requests.
 9. With `post-results: true`, sends the results to [the Shipyard GitHub App](#a-check-and-a-comment-from-shipyard), which completes its check and posts a pull request comment.
@@ -104,6 +104,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
 | `free-disk` | no | `true` | On a GitHub-hosted Linux runner, delete what the image preinstalls that a stack doesn't use before the stack builds: the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, keeping any toolchain a setup action put on `PATH` or in the environment, or that `start` or `run` names. That frees about 20–30 GB of the runner's 14 GB free, which a large app's images and the simulators' can fill. The deletion runs in the background, and the stack waits for it before it builds only while the runner has under 10 GB free. The log shows the free disk before and after. Self-hosted runners, custom images and container jobs are left as they are. Set `false` if a later step uses one of the image's own toolchains, such as its .NET, without a setup action. |
+| `scenarios` | no | `false` | With `rystic compose`, run [your scenarios](#your-scenarios) after `run`: each folder in `rystic/scenarios/` beside `rystic.yaml`, through `rystic compose scenarios`, which takes `run`'s exit as your tests' result. No other folder runs. While `rystic/scenarios/` holds no scenario, none runs and `run`'s exit is the step's. Needs `rystic-version` 0.0.64 or newer. Leave it `false` when `run` calls `rystic compose scenarios` itself. |
 | `post-results` | no | `false` | Tell the Shipyard GitHub App when the run starts, then send it the outcome, the failing step, the end of the test output and the results. The App shows a `Shipyard` check in progress from the start, completes it with the results and posts a pull request comment. Needs the App installed on the repository and `permissions: id-token: write`. See [A check and a comment from Shipyard](#a-check-and-a-comment-from-shipyard). |
 | `github-token` | no | `${{ github.token }}` | The token that finds [the base commit's earlier scenario results](#scenarios-compared-with-the-base-commit) on a pull request. The job's own token needs `permissions: actions: read`. |
 | `logs-name` | no | `rystic-logs-<job>-<random>` | The name of the logs artifact; the results artifact adds `-results`. The default is new each time, so a matrix's legs never collide; a name you set, and that name with `-results`, must be unique in the run. |
@@ -173,6 +174,26 @@ permissions:
   contents: read
   actions: read
 ```
+
+## Your scenarios
+
+`rystic compose scenarios` runs each folder in `rystic/scenarios/` beside `rystic.yaml`, and no other folder. When Shipyard verifies your app's changes each day, it commits each day's verification under `rystic/verifications/<date>/`: a report, the scenarios it wrote for that day's changes in `scenarios/`, and each bug it reproduced in `bugs/`, as a scenario that fails until the bug is fixed. CI never runs a folder there, so merging a day's verification leaves your CI as it was.
+
+With `scenarios: true`, the action runs `rystic compose scenarios` after `run` itself, so nothing in the workflow changes when your first scenario arrives:
+
+- While `rystic/scenarios/` holds no scenario, no scenario runs, a notice in the log says so, and the step's exit is `run`'s.
+- Once it holds one, every run the workflow starts runs all of `rystic/scenarios/` after `run`, scheduled runs included. `run`'s exit goes to `rystic compose scenarios --app-exit`, so [the results](#the-results) and the job summary show both, and the step fails when either does.
+- When `run` already calls `rystic compose scenarios`, the action runs none of its own.
+
+To run a scenario from a day's verification in CI, move its folder into `rystic/scenarios/` in a pull request:
+
+```sh
+git mv rystic/verifications/2026-12-09/scenarios/signup rystic/scenarios/signup
+```
+
+Keep its name unless another scenario there has it. When its `scenario.yaml` names another scenario under `seed_from` or `after`, move that one too, since those names are read in `rystic/scenarios/`. A bug's folder fails until the bug is fixed: move it with the fix, so CI keeps the bug fixed.
+
+The pull request's run runs the moved scenario and shows its result. That run fails when a scenario does not load, such as one whose `seed_from` names a scenario left behind, but not when one runs and fails: a pull request that changes only files under `rystic/` cannot have broken your app. So check that the moved scenario passed in that run before you merge. From then on, runs on your default branch and scheduled runs fail when it fails.
 
 ## How often it runs
 

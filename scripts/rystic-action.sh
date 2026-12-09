@@ -29,7 +29,9 @@
 #             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
 #   wait      waits for the wait-for URL to answer
-#   test      runs the run command; exits with its status
+#   test      runs the run command, then with scenarios each scenario in
+#             rystic/scenarios/ beside rystic.yaml, if it holds any; exits
+#             with run's status, or the scenarios' when run passed
 #   logs      writes the simulators', gateway's, Compose services' and app's logs
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
@@ -81,7 +83,7 @@ POST_LOG_BYTES=65536
 POST_MAX_BYTES=1000000
 # wait-timeout's default, as action.yml and the README state it.
 WAIT_TIMEOUT_DEFAULT=300
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK SCENARIOS'
 # What GitHub's hosted Linux image preinstalls that no stack uses: the Android
 # SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
 # the toolchains a setup action put on PATH or in the environment.
@@ -97,6 +99,10 @@ if [[ $FREE_DISK_FLOOR_GB =~ ^[0-9]{1,6}$ ]]; then FREE_DISK_FLOOR_GB=$((10#$FRE
 BUILD_CACHE_VARS="ACTIONS_RUNTIME_TOKEN ACTIONS_RESULTS_URL ACTIONS_CACHE_URL ACTIONS_CACHE_SERVICE_V2"
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
+# The first CLI whose rystic compose scenarios takes --app-exit, and a run
+# command that calls it: rystic compose, any flags, then scenarios.
+SCENARIOS_CLI_VERSION=0.0.64
+SCENARIOS_CALL='(^|[^A-Za-z0-9_-])rystic[[:space:]]+compose([[:space:]]+-[^[:space:]]*)*[[:space:]]+scenarios([^A-Za-z0-9_-]|$)'
 
 die() {
   echo "::error title=rystic-action::$*"
@@ -366,6 +372,13 @@ cmd_check_inputs() {
     true | false) ;;
     *) die "post-results must be true or false, not $INPUT_POST_RESULTS" ;;
   esac
+  case ${INPUT_SCENARIOS:=false} in
+    true | false) ;;
+    *) die "scenarios must be true or false, not $INPUT_SCENARIOS" ;;
+  esac
+  if [ "$INPUT_SCENARIOS" = true ] && [ "$mode" != rystic-compose ]; then
+    die "scenarios runs rystic compose scenarios, which needs rystic compose: set neither stack-file nor compose-file, and keep rystic.yaml in working-directory"
+  fi
   case ${INPUT_WAIT_FOR:-} in
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
@@ -375,6 +388,9 @@ cmd_check_inputs() {
     die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
   if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
     die "rystic compose needs rystic-version $COMPOSE_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION. With neither stack-file nor compose-file set, the action runs rystic compose with rystic.yaml."
+  fi
+  if [ "$INPUT_SCENARIOS" = true ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$SCENARIOS_CLI_VERSION"; then
+    die "scenarios needs rystic-version $SCENARIOS_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION"
   fi
   if [[ $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] && [ "$mode" != rystic-compose ]; then
     echo "::notice title=rystic-action::with a $mode-file, the simulators run their released images, not rystic $INPUT_RYSTIC_VERSION's"
@@ -1419,24 +1435,59 @@ names_summary() {
   jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
-# cmd_test: runs the run command, with its status. With post-results its
+# has_scenarios DIR: DIR holds an entry not starting with a dot, which
+# rystic compose scenarios reads as a scenario, or refuses as a stray file.
+has_scenarios() {
+  local e
+  for e in "$1"/*; do
+    if [ -e "$e" ] || [ -L "$e" ]; then return 0; fi
+  done
+  return 1
+}
+
+# test_command: the run input, and with scenarios, rystic compose scenarios
+# after it, taking its exit as the app's tests'. The scenarios run only when
+# rystic/scenarios/ beside rystic.yaml holds one and run does not call them
+# itself; each case that runs none is a notice.
+test_command() {
+  local run dir
+  run=$(input RUN)
+  if [ "$(input SCENARIOS)" != true ]; then
+    printf '%s' "$run"
+    return
+  fi
+  dir=$(dirname "$(state_get file)")/rystic/scenarios
+  if [[ $run =~ $SCENARIOS_CALL ]]; then
+    echo "::notice title=rystic-action::run calls rystic compose scenarios itself, so the action runs no scenarios of its own" >&2
+    printf '%s' "$run"
+  elif ! has_scenarios "$dir"; then
+    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so only run ran. A scenario runs here once its folder is in rystic/scenarios/." >&2
+    printf '%s' "$run"
+  else
+    # shellcheck disable=SC2016 # expanded by the shell as_user starts
+    printf 'set +e; ( set -e\n%s\n); app=$?; rystic compose scenarios --app-exit "$app"; sc=$?; [ "$app" -eq 0 ] || exit "$app"; exit "$sc"' "$run"
+  fi
+}
+
+# cmd_test: runs test_command, with its status. With post-results its
 # output, stderr too, also goes to $STATE/test.log through tee on a FIFO. Only
 # the command is waited for: a process it leaves running holds the FIFO open,
 # so tee gets 5 seconds to finish, then is left to the runner's cleanup, and
 # the log's length then is all post reads. Without a FIFO it runs as without
 # post-results.
 cmd_test() {
-  local fifo=$STATE/test.fifo status=0 tee_pid
+  local fifo=$STATE/test.fifo status=0 tee_pid cmd
+  cmd=$(test_command)
   if [ "$(input POST_RESULTS)" = true ] && ! { rm -rf "$fifo" && mkfifo "$fifo"; } 2>/dev/null; then
     echo "::warning title=rystic-action::no FIFO could be made in $STATE, so the test's output will not be posted"
   fi
   if [ ! -p "$fifo" ]; then
-    as_user "$(input RUN)"
+    as_user "$cmd"
     return
   fi
   tee "$STATE/test.log" <"$fifo" &
   tee_pid=$!
-  (as_user "$(input RUN)") >"$fifo" 2>&1 || status=$?
+  (as_user "$cmd") >"$fifo" 2>&1 || status=$?
   for _ in 1 2 3 4 5; do
     kill -0 "$tee_pid" 2>/dev/null || break
     sleep 1

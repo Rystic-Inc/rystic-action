@@ -1948,6 +1948,78 @@ STATE_OF=check-saves SUB='test' run_case saved-run INPUT_RUN= INPUT_WORKING_DIRE
 assert "saved-run: test runs check's run input" [ "$rc" = 4 ]
 assert "saved-run: in check's working-directory" grep -qF "saved-run in $WORK" <<<"$out"
 
+# --- the scenarios input: rystic/scenarios/ and only it, once it holds one -----------
+expect_fail scenarios-not-boolean 'scenarios must be true or false' "$L" "$STACK" INPUT_SCENARIOS=yes
+expect_fail scenarios-with-stack-file 'scenarios runs rystic compose scenarios, which needs rystic compose' "$L" "$STACK" INPUT_SCENARIOS=true
+expect_fail scenarios-with-compose-file 'scenarios runs rystic compose scenarios, which needs rystic compose' "$L" "$COMPOSE" INPUT_SCENARIOS=true
+expect_fail scenarios-cli-0.0.63 'scenarios needs rystic-version 0.0.64 or newer' "$T" "$APP" INPUT_SCENARIOS=true INPUT_RYSTIC_VERSION=0.0.63
+expect_ok scenarios-cli-0.0.64 "$T" "$APP" INPUT_SCENARIOS=true INPUT_RYSTIC_VERSION=0.0.64
+expect_ok scenarios-cli-0.0.100 "$T" "$APP" INPUT_SCENARIOS=true INPUT_RYSTIC_VERSION=0.0.100
+# A rystic that records each call, from where, and exits FAKE_SCENARIOS_EXIT.
+mkdir -p "$WORK/scbin"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$PWD: $*" >>"$FAKE_RYSTIC_OUT"' 'exit "${FAKE_SCENARIOS_EXIT:-0}"' >"$WORK/scbin/rystic"
+chmod +x "$WORK/scbin/rystic"
+SC_APP=$WORK/sc-app
+mkdir -p "$SC_APP"
+touch "$SC_APP/rystic.yaml"
+# scenario_case NAME VAR=VALUE...: check with scenarios: true in $SC_APP, then
+# test with the recording rystic; sets $out, $rc and $calls.
+scenario_case() {
+  local name=$1
+  shift
+  rm -f "$WORK/rystic-calls"
+  STATE_OF='' run_case "$name-check" "$T" INPUT_WORKING_DIRECTORY="$SC_APP" INPUT_SCENARIOS=true "$@"
+  [ "$rc" = 0 ] || { fail "$name: check exit $rc: $out"; return; }
+  STATE_OF=$name-check SUB='test' run_case "$name" PATH="$WORK/scbin:$PATH" FAKE_RYSTIC_OUT="$WORK/rystic-calls" "$@"
+  calls=$(cat "$WORK/rystic-calls" 2>/dev/null || true)
+}
+# Before any scenario is in rystic/scenarios/, only run runs and its exit is the step's.
+scenario_case scenarios-none INPUT_RUN='echo app-tests-ran'
+assert "scenarios-none: passes" [ "$rc" = 0 ]
+assert "scenarios-none: ran run" grep -qx app-tests-ran <<<"$out"
+assert "scenarios-none: ran no scenarios" [ -z "$calls" ]
+assert "scenarios-none: says no scenario is there yet" grep -qF 'rystic/scenarios/ holds no scenario yet' <<<"$out"
+scenario_case scenarios-none-run-fails INPUT_RUN='exit 4'
+assert "scenarios-none-run-fails: exit status is run's" [ "$rc" = 4 ]
+# A folder elsewhere under rystic/, such as a day's verification with a known-failing bug, never runs.
+mkdir -p "$SC_APP/rystic/scenarios" "$SC_APP/rystic/verifications/2026-12-09/scenarios/signup" "$SC_APP/rystic/verifications/2026-12-09/bugs/refund"
+touch "$SC_APP/rystic/scenarios/.gitkeep"
+scenario_case scenarios-only-dotfiles INPUT_RUN='true'
+assert "scenarios-only-dotfiles: passes" [ "$rc" = 0 ]
+assert "scenarios-only-dotfiles: runs no scenarios while rystic/scenarios/ holds only a dotfile" [ -z "$calls" ]
+# A promoted scenario runs: one call of rystic compose scenarios, beside rystic.yaml, with run's exit.
+mkdir -p "$SC_APP/rystic/scenarios/signup"
+scenario_case scenarios-promoted INPUT_RUN='echo app-tests-ran'
+assert "scenarios-promoted: passes" [ "$rc" = 0 ]
+assert "scenarios-promoted: ran run first" grep -qx app-tests-ran <<<"$out"
+assert "scenarios-promoted: ran rystic compose scenarios once, beside rystic.yaml, with run's exit" [ "$calls" = "$SC_APP: compose scenarios --app-exit 0" ]
+assert "scenarios-promoted: names no scenario, so the CLI runs rystic/scenarios/ alone" bash -c '! grep -q verifications <<<"$1"' _ "$calls"
+scenario_case scenarios-fail INPUT_RUN='true' FAKE_SCENARIOS_EXIT=12
+assert "scenarios-fail: exit status is the scenarios' when run passed" [ "$rc" = 12 ]
+scenario_case scenarios-run-fails INPUT_RUN=$'echo first\nexit 3\necho never-printed' FAKE_SCENARIOS_EXIT=0
+assert "scenarios-run-fails: exit status is run's" [ "$rc" = 3 ]
+assert "scenarios-run-fails: a failing line still stops run" bash -c '! grep -q never-printed <<<"$1"' _ "$out"
+assert "scenarios-run-fails: the scenarios still run, given run's exit" [ "$calls" = "$SC_APP: compose scenarios --app-exit 3" ]
+# A run that calls the scenarios itself gets no second call.
+for r in 'rystic compose scenarios' 'echo app && rystic compose --frozen scenarios checkout' $'set -e\nrystic  compose   scenarios'; do
+  scenario_case "scenarios-run-calls-them $r" INPUT_RUN="$r"
+  assert "scenarios-run-calls-them $r: one call, run's own" [ "$(grep -c . <<<"$calls")" = 1 ]
+  assert "scenarios-run-calls-them $r: says the action runs none of its own" grep -qF 'run calls rystic compose scenarios itself' <<<"$out"
+done
+scenario_case scenarios-run-names-another INPUT_RUN='echo rystic compose scenarios-report'
+assert "scenarios-run-names-another: a longer word is no call, so the action runs them" [ "$calls" = "$SC_APP: compose scenarios --app-exit 0" ]
+# Without the input, the action never runs them, whatever rystic/scenarios/ holds.
+STATE_OF='' run_case scenarios-off-check "$T" INPUT_WORKING_DIRECTORY="$SC_APP"
+rm -f "$WORK/rystic-calls"
+STATE_OF=scenarios-off-check SUB='test' run_case scenarios-off INPUT_RUN='true' PATH="$WORK/scbin:$PATH" FAKE_RYSTIC_OUT="$WORK/rystic-calls"
+assert "scenarios-off: passes" [ "$rc" = 0 ]
+assert "scenarios-off: runs no scenarios" [ ! -e "$WORK/rystic-calls" ]
+assert "scenarios-off: says nothing of them" bash -c '! grep -q "rystic/scenarios" <<<"$1"' _ "$out"
+# With post-results, the scenarios' output joins the test log post sends.
+scenario_case scenarios-posted INPUT_RUN='echo app-tests-ran' INPUT_POST_RESULTS=true
+assert "scenarios-posted: passes" [ "$rc" = 0 ]
+assert "scenarios-posted: the test log holds run's output" grep -qx app-tests-ran "$WORK/state-scenarios-posted-check/test.log"
+
 # --- the disk clean-up ---------------------------------------------------------
 expect_fail free-disk-not-boolean 'free-disk must be true or false' "$L" "$STACK" INPUT_FREE_DISK=yes
 
