@@ -100,7 +100,7 @@ GitHub gives no OIDC token to a pull request from a fork, and rystic.ai refuses 
 | `start` | no | | A command that starts your app. It runs in the background once the stack is up; its output goes to `app.log` in the logs. A command that exits 0 at once, such as `docker run -d`, is fine; one that exits non-zero before `wait-for` answers fails the step. |
 | `wait-for` | no | | A URL the action waits for before the tests run, such as your app's health check. It must answer with a status below 400. |
 | `wait-timeout` | no | `300` | Seconds to wait for the stack to come up, and again for `wait-for`. |
-| `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. |
+| `run` | yes | | The command that runs your tests. It runs as a step's `run` does, in `bash -eo pipefail`, so any failing line fails it. With `scenarios: true` it may be empty, so that only [your scenarios](#your-scenarios) run. |
 | `strict` | no | `false` | With a `stack-file` whose services set `intercept: true`, refuse every host no simulator covers, so a call your app makes to any other service fails instead of reaching it. With `rystic compose`, set `gateway: {strict: true}` in `rystic.yaml` instead. |
 | `working-directory` | no | `.` | The directory the files are relative to and the commands run in. |
 | `free-disk` | no | `true` | On a GitHub-hosted Linux runner, delete what the image preinstalls that a stack doesn't use before the stack builds: the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, keeping any toolchain a setup action put on `PATH` or in the environment, or that `start` or `run` names. That frees about 20–30 GB of the runner's 14 GB free, which a large app's images and the simulators' can fill. The deletion runs in the background, and the stack waits for it before it builds only while the runner has under 10 GB free. The log shows the free disk before and after. Self-hosted runners, custom images and container jobs are left as they are. Set `false` if a later step uses one of the image's own toolchains, such as its .NET, without a setup action. |
@@ -183,11 +183,13 @@ With `scenarios: true`, the action runs `rystic compose scenarios` after `run` i
 
 - While `rystic/scenarios/` holds no scenario, no scenario runs, a notice in the log says so, and the step's exit is `run`'s.
 - Once it holds one, every run the workflow starts runs all of `rystic/scenarios/` after `run`, scheduled runs included. `run`'s exit goes to `rystic compose scenarios --app-exit`, so [the results](#the-results) and the job summary show both, and the step fails when either does.
+- With an empty `run`, only the scenarios run, and the results hold no result for your app's own tests.
 - When `run` already calls `rystic compose scenarios`, the action runs none of its own.
 
-To run a scenario from a day's verification in CI, move its folder into `rystic/scenarios/` in a pull request:
+To run a scenario from a day's verification in CI, move its folder into `rystic/scenarios/` in a pull request. `git mv` needs the folder to exist, which it does not before your first scenario:
 
 ```sh
+mkdir -p rystic/scenarios
 git mv rystic/verifications/2026-12-09/scenarios/signup rystic/scenarios/signup
 ```
 

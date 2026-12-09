@@ -353,7 +353,8 @@ cmd_check_inputs() {
     echo "::warning title=rystic-action::compose-file $file never names RYSTIC_TOKEN, so its simulators get no API key unless an env_file gives it: add RYSTIC_TOKEN: \${RYSTIC_TOKEN} to each simulator's environment"
   fi
 
-  [ -n "${INPUT_RUN:-}" ] || die "the run input is empty: give the command that runs your tests"
+  [ -n "${INPUT_RUN:-}" ] || [ "${INPUT_SCENARIOS:-}" = true ] ||
+    die "the run input is empty: give the command that runs your tests, or set scenarios: true to run only your scenarios"
   case ${INPUT_STRICT:=false} in
     true | false) ;;
     *) die "strict must be true or false, not $INPUT_STRICT" ;;
@@ -1435,10 +1436,13 @@ names_summary() {
   jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
-# has_scenarios DIR: DIR holds an entry not starting with a dot, which
-# rystic compose scenarios reads as a scenario, or refuses as a stray file.
+# has_scenarios DIR: DIR is there, and is not a folder the action can read
+# that holds only entries starting with a dot. rystic compose scenarios then
+# runs each scenario in it, or says why it cannot.
 has_scenarios() {
   local e
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; } || return 0
   for e in "$1"/*; do
     if [ -e "$e" ] || [ -L "$e" ]; then return 0; fi
   done
@@ -1446,9 +1450,9 @@ has_scenarios() {
 }
 
 # test_command: the run input, and with scenarios, rystic compose scenarios
-# after it, taking its exit as the app's tests'. The scenarios run only when
-# rystic/scenarios/ beside rystic.yaml holds one and run does not call them
-# itself; each case that runs none is a notice.
+# after it, taking its exit as the app's tests' when run is set. The
+# scenarios run only when rystic/scenarios/ beside rystic.yaml holds one and
+# run does not call them itself; each case that runs none is a notice.
 test_command() {
   local run dir
   run=$(input RUN)
@@ -1461,8 +1465,10 @@ test_command() {
     echo "::notice title=rystic-action::run calls rystic compose scenarios itself, so the action runs no scenarios of its own" >&2
     printf '%s' "$run"
   elif ! has_scenarios "$dir"; then
-    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so only run ran. A scenario runs here once its folder is in rystic/scenarios/." >&2
+    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so ${run:+only run ran}${run:-nothing ran}. A scenario runs here once its folder is in rystic/scenarios/." >&2
     printf '%s' "$run"
+  elif [ -z "$run" ]; then
+    printf 'rystic compose scenarios'
   else
     # shellcheck disable=SC2016 # expanded by the shell as_user starts
     printf 'set +e; ( set -e\n%s\n); app=$?; rystic compose scenarios --app-exit "$app"; sc=$?; [ "$app" -eq 0 ] || exit "$app"; exit "$sc"' "$run"

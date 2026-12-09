@@ -1968,7 +1968,7 @@ scenario_case() {
   local name=$1
   shift
   rm -f "$WORK/rystic-calls"
-  STATE_OF='' run_case "$name-check" "$T" INPUT_WORKING_DIRECTORY="$SC_APP" INPUT_SCENARIOS=true "$@"
+  STATE_OF='' run_case "$name-check" "$T" INPUT_WORKING_DIRECTORY="${SC_DIR:-$SC_APP}" INPUT_SCENARIOS=true "$@"
   [ "$rc" = 0 ] || { fail "$name: check exit $rc: $out"; return; }
   STATE_OF=$name-check SUB='test' run_case "$name" PATH="$WORK/scbin:$PATH" FAKE_RYSTIC_OUT="$WORK/rystic-calls" "$@"
   calls=$(cat "$WORK/rystic-calls" 2>/dev/null || true)
@@ -2015,6 +2015,28 @@ STATE_OF=scenarios-off-check SUB='test' run_case scenarios-off INPUT_RUN='true' 
 assert "scenarios-off: passes" [ "$rc" = 0 ]
 assert "scenarios-off: runs no scenarios" [ ! -e "$WORK/rystic-calls" ]
 assert "scenarios-off: says nothing of them" bash -c '! grep -q "rystic/scenarios" <<<"$1"' _ "$out"
+# With an empty run, only the scenarios run, and with no app tests the CLI gets no --app-exit.
+expect_fail run-empty-without-scenarios 'or set scenarios: true to run only your scenarios' "$T" INPUT_WORKING_DIRECTORY="$SC_APP" INPUT_RUN=
+scenario_case scenarios-empty-run INPUT_RUN= FAKE_SCENARIOS_EXIT=12
+assert "scenarios-empty-run: exit status is the scenarios'" [ "$rc" = 12 ]
+assert "scenarios-empty-run: runs the scenarios with no app exit" [ "$calls" = "$SC_APP: compose scenarios" ]
+mkdir -p "$WORK/sc-none"
+touch "$WORK/sc-none/rystic.yaml"
+SC_DIR=$WORK/sc-none scenario_case scenarios-empty-run-none INPUT_RUN=
+assert "scenarios-empty-run-none: passes" [ "$rc" = 0 ]
+assert "scenarios-empty-run-none: runs nothing" [ -z "$calls" ]
+assert "scenarios-empty-run-none: says nothing ran" grep -qF 'holds no scenario yet, so nothing ran' <<<"$out"
+# A rystic/scenarios that is no folder the action can read goes to the CLI, which says why it cannot run it.
+mkdir -p "$WORK/sc-file/rystic" "$WORK/sc-locked/rystic/scenarios/signup"
+touch "$WORK/sc-file/rystic.yaml" "$WORK/sc-file/rystic/scenarios" "$WORK/sc-locked/rystic.yaml"
+SC_DIR=$WORK/sc-file scenario_case scenarios-a-file INPUT_RUN='true'
+assert "scenarios-a-file: the CLI is asked" [ "$calls" = "$WORK/sc-file: compose scenarios --app-exit 0" ]
+chmod 000 "$WORK/sc-locked/rystic/scenarios"
+SC_DIR=$WORK/sc-locked scenario_case scenarios-unreadable INPUT_RUN='true'
+chmod 755 "$WORK/sc-locked/rystic/scenarios"
+if [ "$(id -u)" != 0 ]; then
+  assert "scenarios-unreadable: the CLI is asked" [ "$calls" = "$WORK/sc-locked: compose scenarios --app-exit 0" ]
+fi
 # With post-results, the scenarios' output joins the test log post sends.
 scenario_case scenarios-posted INPUT_RUN='echo app-tests-ran' INPUT_POST_RESULTS=true
 assert "scenarios-posted: passes" [ "$rc" = 0 ]
