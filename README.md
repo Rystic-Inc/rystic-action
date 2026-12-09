@@ -193,7 +193,7 @@ mkdir -p rystic/scenarios
 git mv rystic/verifications/2026-12-09/scenarios/signup rystic/scenarios/signup
 ```
 
-Keep its name unless another scenario there has it. When its `scenario.yaml` names another scenario under `seed_from` or `after`, move that one too, since those names are read in `rystic/scenarios/`. A bug's folder fails until the bug is fixed: move it with the fix, so CI keeps the bug fixed.
+Keep its name unless another scenario there has it: `git mv` puts a folder inside one of the same name, so to replace a scenario, `git rm -r` it first. When its `scenario.yaml` names another scenario under `seed_from` or `after`, move that one too, since those names are read in `rystic/scenarios/`. A bug's folder fails until the bug is fixed: move it with the fix, so CI keeps the bug fixed.
 
 The pull request's run runs the moved scenario and shows its result. That run fails when a scenario does not load, such as one whose `seed_from` names a scenario left behind, but not when one runs and fails: a pull request that changes only files under `rystic/` cannot have broken your app. So check that the moved scenario passed in that run before you merge. From then on, runs on your default branch and scheduled runs fail when it fails.
 

@@ -1436,12 +1436,16 @@ names_summary() {
   jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
-# has_scenarios DIR: DIR is there, and is not a folder the action can read
-# that holds only entries starting with a dot. rystic compose scenarios then
-# runs each scenario in it, or says why it cannot.
+# has_scenarios DIR: DIR is there, or its parent is no folder the action can
+# enter, and DIR is not a readable folder holding only entries starting with
+# a dot. rystic compose scenarios then runs each scenario, or says why not.
 has_scenarios() {
-  local e
-  [ -e "$1" ] || [ -L "$1" ] || return 1
+  local e up
+  if ! [ -e "$1" ] && ! [ -L "$1" ]; then
+    up=$(dirname "$1")
+    { [ -e "$up" ] || [ -L "$up" ]; } && ! { [ -d "$up" ] && [ -x "$up" ]; }
+    return
+  fi
   { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; } || return 0
   for e in "$1"/*; do
     if [ -e "$e" ] || [ -L "$e" ]; then return 0; fi
@@ -1454,8 +1458,9 @@ has_scenarios() {
 # scenarios run only when rystic/scenarios/ beside rystic.yaml holds one and
 # run does not call them itself; each case that runs none is a notice.
 test_command() {
-  local run dir
+  local run dir ran='only run ran'
   run=$(input RUN)
+  [ -n "$run" ] || ran='nothing ran'
   if [ "$(input SCENARIOS)" != true ]; then
     printf '%s' "$run"
     return
@@ -1465,7 +1470,7 @@ test_command() {
     echo "::notice title=rystic-action::run calls rystic compose scenarios itself, so the action runs no scenarios of its own" >&2
     printf '%s' "$run"
   elif ! has_scenarios "$dir"; then
-    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so ${run:+only run ran}${run:-nothing ran}. A scenario runs here once its folder is in rystic/scenarios/." >&2
+    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so $ran. A scenario runs here once its folder is in rystic/scenarios/." >&2
     printf '%s' "$run"
   elif [ -z "$run" ]; then
     printf 'rystic compose scenarios'

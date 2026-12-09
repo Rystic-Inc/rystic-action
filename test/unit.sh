@@ -1978,7 +1978,7 @@ scenario_case scenarios-none INPUT_RUN='echo app-tests-ran'
 assert "scenarios-none: passes" [ "$rc" = 0 ]
 assert "scenarios-none: ran run" grep -qx app-tests-ran <<<"$out"
 assert "scenarios-none: ran no scenarios" [ -z "$calls" ]
-assert "scenarios-none: says no scenario is there yet" grep -qF 'rystic/scenarios/ holds no scenario yet' <<<"$out"
+assert "scenarios-none: says no scenario is there yet, and that only run ran" grep -qF 'rystic/scenarios/ holds no scenario yet, so only run ran. A scenario' <<<"$out"
 scenario_case scenarios-none-run-fails INPUT_RUN='exit 4'
 assert "scenarios-none-run-fails: exit status is run's" [ "$rc" = 4 ]
 # A folder elsewhere under rystic/, such as a day's verification with a known-failing bug, never runs.
@@ -2037,6 +2037,16 @@ chmod 755 "$WORK/sc-locked/rystic/scenarios"
 if [ "$(id -u)" != 0 ]; then
   assert "scenarios-unreadable: the CLI is asked" [ "$calls" = "$WORK/sc-locked: compose scenarios --app-exit 0" ]
 fi
+chmod 000 "$WORK/sc-locked/rystic"
+SC_DIR=$WORK/sc-locked scenario_case scenarios-rystic-unreadable INPUT_RUN='true'
+chmod 755 "$WORK/sc-locked/rystic"
+if [ "$(id -u)" != 0 ]; then
+  assert "scenarios-rystic-unreadable: the CLI is asked" [ "$calls" = "$WORK/sc-locked: compose scenarios --app-exit 0" ]
+fi
+mkdir -p "$WORK/sc-rystic-file"
+touch "$WORK/sc-rystic-file/rystic.yaml" "$WORK/sc-rystic-file/rystic"
+SC_DIR=$WORK/sc-rystic-file scenario_case scenarios-rystic-a-file INPUT_RUN='true'
+assert "scenarios-rystic-a-file: the CLI is asked" [ "$calls" = "$WORK/sc-rystic-file: compose scenarios --app-exit 0" ]
 # With post-results, the scenarios' output joins the test log post sends.
 scenario_case scenarios-posted INPUT_RUN='echo app-tests-ran' INPUT_POST_RESULTS=true
 assert "scenarios-posted: passes" [ "$rc" = 0 ]
