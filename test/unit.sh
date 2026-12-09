@@ -2047,6 +2047,16 @@ mkdir -p "$WORK/sc-rystic-file"
 touch "$WORK/sc-rystic-file/rystic.yaml" "$WORK/sc-rystic-file/rystic"
 SC_DIR=$WORK/sc-rystic-file scenario_case scenarios-rystic-a-file INPUT_RUN='true'
 assert "scenarios-rystic-a-file: the CLI is asked" [ "$calls" = "$WORK/sc-rystic-file: compose scenarios --app-exit 0" ]
+# Under runs: nightly, a promoted scenario runs on the nightly tick and nothing runs on any other trigger.
+NIGHTLY_APP=$WORK/sc-nightly
+runs_yaml "$NIGHTLY_APP" 'runs: nightly'
+mkdir -p "$NIGHTLY_APP/rystic/scenarios/signup" "$NIGHTLY_APP/rystic/verifications/2026-12-09/bugs/refund"
+expect_runs scenarios-nightly-tick "$NIGHTLY_APP" schedule 07 INPUT_SCENARIOS=true
+rm -f "$WORK/rystic-calls"
+STATE_OF=scenarios-nightly-tick SUB='test' run_case scenarios-nightly-tick-test PATH="$WORK/scbin:$PATH" FAKE_RYSTIC_OUT="$WORK/rystic-calls"
+assert "scenarios-nightly-tick: the promoted scenario runs on the nightly tick" [ "$(cat "$WORK/rystic-calls" 2>/dev/null)" = "$NIGHTLY_APP: compose scenarios --app-exit 0" ]
+expect_skips scenarios-nightly-other-tick "$NIGHTLY_APP" schedule 18 INPUT_SCENARIOS=true
+expect_skips scenarios-nightly-pull-request "$NIGHTLY_APP" pull_request 07 INPUT_SCENARIOS=true
 # With post-results, the scenarios' output joins the test log post sends.
 scenario_case scenarios-posted INPUT_RUN='echo app-tests-ran' INPUT_POST_RESULTS=true
 assert "scenarios-posted: passes" [ "$rc" = 0 ]
