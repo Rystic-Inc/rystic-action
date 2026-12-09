@@ -39,7 +39,7 @@ inputs:
     required: false
     default: '300'
   run:
-    description: The command that runs your tests. Its exit status is the step's.
+    description: The command that runs your tests. Its exit status is the step's. With scenarios true, it may be empty, so that only your scenarios run.
     required: true
   strict:
     description: 'With a stack-file whose services set `intercept: true`, refuse every host no simulator covers. With rystic compose, set `gateway: {strict: true}` in rystic.yaml instead.'
@@ -57,6 +57,10 @@ inputs:
     description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) in the background, freeing about 20 to 30 GB. The stack waits for it before it builds only while the runner has under 10 GB free. Self-hosted runners, custom images and container jobs are left as they are.'
     required: false
     default: 'true'
+  scenarios:
+    description: 'With rystic compose, run your scenarios after run: each folder in rystic/scenarios/ beside rystic.yaml, through `rystic compose scenarios`, which takes run''s exit as your tests'' result. No other folder runs, so a scenario kept anywhere else, such as under rystic/verifications/, never does. While rystic/scenarios/ holds no scenario, none runs and run''s exit is the step''s. Leave it false when run calls rystic compose scenarios itself.'
+    required: false
+    default: 'false'
   github-token:
     description: 'The token that finds the base commit''s earlier scenario results on a pull request. The default, the job''s own token, needs `permissions: actions: read`.'
     required: false
@@ -109,6 +113,7 @@ runs:
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
         INPUT_POST_RESULTS: ${{ inputs.post-results }}
         INPUT_FREE_DISK: ${{ inputs.free-disk }}
+        INPUT_SCENARIOS: ${{ inputs.scenarios }}
     # With post-results, Shipyard's check shows the run in progress from here;
     # a failed send is a notice, never a failed test run.
     - name: Tell Shipyard the run started
