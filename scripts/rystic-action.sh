@@ -7,40 +7,27 @@
 #             inputs for the later steps
 #   runs      check/action.yml's step: skip=true or skip=false as check
 #             decides, and nothing else, for the steps before the action
-#   started   with post-results, tells the Shipyard GitHub App the run has
-#             started, so its check shows in progress until post sends the
-#             results; a failure is a notice, never a failed run
 #   disk      on a GitHub-hosted Linux runner, with free-disk, deletes what the
 #             image preinstalls that no stack uses, in the background; up
 #             waits for it only while the free disk is under the floor
 #   install   installs the rystic CLI at rystic-version and puts it on PATH,
-#             timing itself; a prerelease build comes from BUILDS_URL over the
-#             job's OIDC token
+#             timing itself
 #   login     with no credential set, trades the job's OIDC token for a key;
 #             then logs Docker in to registry.rystic.ai with the credential
 #   up        starts the stack: the stack-file's simulators (rystic up), the
 #             compose-file's services (docker compose up --wait), or with
 #             neither, the app's Compose files beside the simulators the
 #             working directory's rystic.yaml pins (rystic compose --frozen up;
-#             with a prerelease build, its simulator images first; on a
-#             GitHub-hosted runner, with the build cache's token the cache
+#             on a GitHub-hosted runner, with the build cache's token the cache
 #             step saved)
-#   baseline  on a pull request with rystic compose, writes .rystic/baseline.json:
-#             the base commit's earlier scenario results, or why there are none
 #   start     starts the start command in the background, then waits
 #   wait      waits for the wait-for URL to answer
-#   test      runs the run command, then with scenarios each scenario in
-#             rystic/scenarios/ beside rystic.yaml, if it holds any; exits
-#             with run's status, or the scenarios' when run passed
-#   logs      writes the simulators', gateway's, Compose services' and app's logs
+#   test      runs the run command; exits with its status
+#   logs      writes the simulators', gateway's, Compose services', verify and
+#             app's logs
 #   down      stops the app and tears the stack down
 #   report    writes results.json, the step outputs and the job summary from
 #             the steps' outcomes and the results rystic compose wrote
-#   save      on a push, or a pull request from the repository itself, names
-#             the artifact that keeps this run's scenario results as a baseline
-#   post      with post-results, sends them, the end of the test's output and
-#             the run's length to the Shipyard GitHub App over the job's OIDC
-#             token; a failure is a warning, never a failed run
 #   cache     on a GitHub-hosted runner, saves the build cache up only read,
 #             with the token the second cache step saved; a failure is a
 #             warning, never a failed run
@@ -48,8 +35,7 @@
 # check reads the inputs from INPUT_<NAME> variables (dashes as underscores);
 # the later steps read what check saved. The credential is the license or the
 # API key: the license or token input, else RYSTIC_LICENSE or RYSTIC_TOKEN,
-# else a key the exchange gives. Only login and up use it; post gets it only
-# to leave it out of what it sends.
+# else a key the exchange gives. Only login and up use it.
 # The steps share $RYSTIC_ACTION_STATE (default $RUNNER_TEMP/rystic-action).
 set -euo pipefail
 
@@ -62,28 +48,14 @@ export DOCKER_CONFIG=$STATE/docker-config
 export PATH=$BIN:$PATH
 REGISTRY=registry.rystic.ai
 INSTALL_URL=https://www.rystic.ai/install.sh
-# Where post sends the results, where started says the run began (the same
-# App), and the audience of the token both send.
-RESULTS_URL=${RYSTIC_RESULTS_URL:-https://app.rystic.ai/v1/results}
-STARTED_URL=''
-if [[ $RESULTS_URL =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/]+ ]]; then STARTED_URL=${BASH_REMATCH[0]}/v1/runs/started; fi
-RESULTS_AUDIENCE=https://app.rystic.ai
-# Where login trades the job's OIDC token for a key, and its token's audience,
-# which the results URL refuses; the most it waits on a Retry-After.
+# Where login trades the job's OIDC token for a key, its token's audience,
+# and the most it waits on a Retry-After.
 EXCHANGE_URL=${RYSTIC_EXCHANGE_URL:-https://www.rystic.ai/api/github/exchange}
 EXCHANGE_AUDIENCE=https://www.rystic.ai
 EXCHANGE_MAX_WAIT=30
-# A prerelease build's version, and where its files come from with a token for
-# RESULTS_AUDIENCE: the CLI, each simulator's image and the manifest of both.
-PRERELEASE='^0\.0\.0-dev\.[0-9]{12}\.g[0-9a-f]{12}$'
-BUILDS_URL=${RYSTIC_BUILDS_URL:-https://app.rystic.ai/v1/dev-builds}
-# The most of the test's output post sends, and the most it sends at all,
-# under the App's 1 MiB; past that it leaves results.json out.
-POST_LOG_BYTES=65536
-POST_MAX_BYTES=1000000
 # wait-timeout's default, as action.yml and the README state it.
 WAIT_TIMEOUT_DEFAULT=300
-SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME POST_RESULTS FREE_DISK SCENARIOS'
+SAVED_INPUTS='RYSTIC_VERSION START WAIT_FOR WAIT_TIMEOUT RUN STRICT LOGS_NAME FREE_DISK'
 # What GitHub's hosted Linux image preinstalls that no stack uses: the Android
 # SDK, .NET and Haskell. disk deletes these and the hosted tool cache, but for
 # the toolchains a setup action put on PATH or in the environment.
@@ -99,10 +71,6 @@ if [[ $FREE_DISK_FLOOR_GB =~ ^[0-9]{1,6}$ ]]; then FREE_DISK_FLOOR_GB=$((10#$FRE
 BUILD_CACHE_VARS="ACTIONS_RUNTIME_TOKEN ACTIONS_RESULTS_URL ACTIONS_CACHE_URL ACTIONS_CACHE_SERVICE_V2"
 # The first CLI with rystic compose.
 COMPOSE_CLI_VERSION=0.0.45
-# The first CLI whose rystic compose scenarios takes --app-exit, and a run
-# command that calls it: rystic compose, any flags, then scenarios.
-SCENARIOS_CLI_VERSION=0.0.64
-SCENARIOS_CALL='(^|[^A-Za-z0-9_-])rystic[[:space:]]+compose([[:space:]]+-[^[:space:]]*)*[[:space:]]+scenarios([^A-Za-z0-9_-]|$)'
 
 die() {
   echo "::error title=rystic-action::$*"
@@ -353,8 +321,7 @@ cmd_check_inputs() {
     echo "::warning title=rystic-action::compose-file $file never names RYSTIC_TOKEN, so its simulators get no API key unless an env_file gives it: add RYSTIC_TOKEN: \${RYSTIC_TOKEN} to each simulator's environment"
   fi
 
-  [ -n "${INPUT_RUN:-}" ] || [ "${INPUT_SCENARIOS:-}" = true ] ||
-    die "the run input is empty: give the command that runs your tests, or set scenarios: true to run only your scenarios"
+  [ -n "${INPUT_RUN:-}" ] || die "the run input is empty: give the command that runs your tests"
   case ${INPUT_STRICT:=false} in
     true | false) ;;
     *) die "strict must be true or false, not $INPUT_STRICT" ;;
@@ -369,32 +336,15 @@ cmd_check_inputs() {
     true | false) ;;
     *) die "free-disk must be true or false, not $INPUT_FREE_DISK" ;;
   esac
-  case ${INPUT_POST_RESULTS:=false} in
-    true | false) ;;
-    *) die "post-results must be true or false, not $INPUT_POST_RESULTS" ;;
-  esac
-  case ${INPUT_SCENARIOS:=false} in
-    true | false) ;;
-    *) die "scenarios must be true or false, not $INPUT_SCENARIOS" ;;
-  esac
-  if [ "$INPUT_SCENARIOS" = true ] && [ "$mode" != rystic-compose ]; then
-    die "scenarios runs rystic compose scenarios, which needs rystic compose: set neither stack-file nor compose-file, and keep rystic.yaml in working-directory"
-  fi
   case ${INPUT_WAIT_FOR:-} in
     '' | http://* | https://*) ;;
     *) die "wait-for must be an http:// or https:// URL, not $INPUT_WAIT_FOR" ;;
   esac
   [[ ${INPUT_WAIT_TIMEOUT:=$WAIT_TIMEOUT_DEFAULT} =~ ^[1-9][0-9]*$ ]] || die "wait-timeout must be a whole number of seconds, not $INPUT_WAIT_TIMEOUT"
-  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ || $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] ||
+  [[ ${INPUT_RYSTIC_VERSION:=latest} =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
     die "rystic-version must be a version such as 0.0.41, or latest; not $INPUT_RYSTIC_VERSION"
   if [ "$mode" = rystic-compose ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$COMPOSE_CLI_VERSION"; then
     die "rystic compose needs rystic-version $COMPOSE_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION. With neither stack-file nor compose-file set, the action runs rystic compose with rystic.yaml."
-  fi
-  if [ "$INPUT_SCENARIOS" = true ] && [[ $INPUT_RYSTIC_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_before "$INPUT_RYSTIC_VERSION" "$SCENARIOS_CLI_VERSION"; then
-    die "scenarios needs rystic-version $SCENARIOS_CLI_VERSION or newer, not $INPUT_RYSTIC_VERSION"
-  fi
-  if [[ $INPUT_RYSTIC_VERSION =~ $PRERELEASE ]] && [ "$mode" != rystic-compose ]; then
-    echo "::notice title=rystic-action::with a $mode-file, the simulators run their released images, not rystic $INPUT_RYSTIC_VERSION's"
   fi
   local refused='[":<>|*?\\/]'
   if [[ ${INPUT_LOGS_NAME:-} == *$refused* || ${INPUT_LOGS_NAME:-} == *[$'\r\n']* ]]; then
@@ -570,17 +520,12 @@ cmd_install() {
   version=$(input RYSTIC_VERSION)
   version=${version:-latest}
   mkdir -p "$BIN"
-  if [[ $version =~ $PRERELEASE ]]; then
-    install_prerelease "$version"
-  else
-    curl -fsSL --retry 3 "$INSTALL_URL" -o "$STATE/install.sh" || die "cannot download $INSTALL_URL"
-    if ! RYSTIC_VERSION=$version RYSTIC_BIN=$BIN RYSTIC_NO_LOGIN=1 CI=1 sh "$STATE/install.sh" >"$STATE/install.log" 2>&1; then
-      cat "$STATE/install.log"
-      die "installing rystic $version failed (see the lines above)"
-    fi
-    grep '^installed rystic' "$STATE/install.log" || true
+  curl -fsSL --retry 3 "$INSTALL_URL" -o "$STATE/install.sh" || die "cannot download $INSTALL_URL"
+  if ! RYSTIC_VERSION=$version RYSTIC_BIN=$BIN RYSTIC_NO_LOGIN=1 CI=1 sh "$STATE/install.sh" >"$STATE/install.log" 2>&1; then
+    cat "$STATE/install.log"
+    die "installing rystic $version failed (see the lines above)"
   fi
-  save_cli
+  grep '^installed rystic' "$STATE/install.log" || true
   [ -z "${GITHUB_PATH:-}" ] || echo "$BIN" >>"$GITHUB_PATH"
   state_set install_ms $(($(now_ms) - began))
 }
@@ -592,158 +537,6 @@ now_ms() {
   ms=$(date +%s%3N)
   [[ $ms =~ ^[0-9]+$ ]] || ms=$(($(date +%s) * 1000))
   printf '%s' "$ms"
-}
-
-# save_cli: saves the installed CLI's version and commit for post, or nothing.
-# Best effort, and bounded: the CLI also asks Docker what runs.
-save_cli() {
-  local cli limit=()
-  if command -v timeout >/dev/null; then limit=(timeout 30); elif command -v gtimeout >/dev/null; then limit=(gtimeout 30); fi
-  cli=$(${limit[@]+"${limit[@]}"} "$BIN/rystic" version --json 2>/dev/null </dev/null | jq -ce '.data.cli
-    | {version: (.version | strings | select(test("^[0-9A-Za-z.+-]{1,64}$")))}
-      + (.commit | if type == "string" and test("^[0-9a-f]{7,40}$") then {commit: .} else {} end)' 2>/dev/null) || cli=''
-  if [ -n "$cli" ]; then state_set cli "$cli"; else rm -f "$STATE/vars/cli"; fi
-}
-
-# app_token WHAT: sets APP_TOKEN to the job's OIDC token for RESULTS_AUDIENCE,
-# masked, or fails saying why there is none; WHAT names what it is for.
-app_token() {
-  has_oidc || die "$1 needs the job's OIDC token: grant the job permissions: id-token: write"
-  APP_TOKEN=$(oidc_token "$RESULTS_AUDIENCE") || APP_TOKEN=''
-  [ -n "$APP_TOKEN" ] || die "GitHub gave the job no OIDC token for $RESULTS_AUDIENCE, which $1 needs. Try the run again."
-  echo "::add-mask::$APP_TOKEN"
-}
-
-# build_get TOKEN VERSION FILE OUT: downloads FILE of prerelease build VERSION
-# to OUT. The route answers with a redirect to the file, followed with no
-# token; a 404 or 410 fails with what it means, never a body's markup.
-build_get() {
-  local answer status location url=$BUILDS_URL/$2/$3 message
-  answer=$(printf 'header = "Authorization: Bearer %s"\n' "$1" |
-    curl -sS --max-time 60 --retry 2 --config - -o "$4" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null) || answer=000
-  status=${answer%% *} location=${answer#* }
-  case $status in
-    301 | 302 | 303 | 307 | 308)
-      [[ $location =~ ^https?:// ]] || die "$BUILDS_URL answered $3 of rystic $2 with no place to download it from"
-      curl -fsS --max-time 900 --retry 3 -o "$4" "$location" 2>/dev/null || die "downloading $3 of rystic $2 failed. Try the run again."
-      ;;
-    200) ;;
-    404)
-      [[ $3 == manifest.json ]] || die "rystic $2 has no $3"
-      die "rystic version $2 does not exist"
-      ;;
-    410)
-      message=$(jq -r '(.message // .error) | strings' "$4" 2>/dev/null) || message=$(head -c 500 "$4")
-      die "$(one_line "${message:-rystic version $2 is no longer available}")"
-      ;;
-    000) die "could not reach $BUILDS_URL to download rystic $2. Try the run again." ;;
-    *) die "$BUILDS_URL did not give $3 of rystic $2 (HTTP $status). Try the run again." ;;
-  esac
-}
-
-sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'; }
-
-# build_check MANIFEST NAME FILE: FILE is the manifest's file NAME, by its sha256.
-build_check() {
-  local want
-  want=$(jq -r --arg n "$2" '[.files[]? | objects | select(.name == $n) | .sha256 | strings][0] // empty' "$1" 2>/dev/null) || want=''
-  [[ $want =~ ^[0-9a-f]{64}$ ]] || die "the manifest of rystic $(jq -r .version "$1") does not list $2"
-  [ "$(sha256_of "$3")" = "$want" ] || die "the downloaded $2 does not match the sha256 its manifest lists. Try the run again."
-}
-
-# install_prerelease VERSION: installs prerelease build VERSION's CLI, and
-# keeps its manifest for up.
-install_prerelease() {
-  local v=$1 dir=$STATE/prerelease out
-  app_token "rystic-version $v"
-  rm -rf "$dir" && mkdir -p "$dir"
-  build_get "$APP_TOKEN" "$v" manifest.json "$dir/manifest.json"
-  jq -e --arg v "$v" '.version == $v and (.files | type == "array") and ((.simulators // []) | type == "array")' "$dir/manifest.json" >/dev/null 2>&1 ||
-    die "the manifest of rystic $v could not be read"
-  build_get "$APP_TOKEN" "$v" rystic "$dir/rystic"
-  build_check "$dir/manifest.json" rystic "$dir/rystic"
-  chmod +x "$dir/rystic" && mv "$dir/rystic" "$BIN/rystic"
-  out=$("$BIN/rystic" --version 2>&1) || die "rystic $v does not run on this runner (it is built for Linux on x86-64): $(one_line "$out")"
-  note "installed rystic $v → $BIN/rystic"
-  printf '%s\n' "$out"
-}
-
-# prerelease_config: rystic compose config's JSON, its errors in config.err.
-# Each variable it names as required and missing, which up's env files would
-# set, gets a placeholder for config alone, up to 32 and never one twice; one
-# rystic, docker or a proxy reads itself never does. Only the simulators'
-# image refs are read, and up interpolates its own values.
-prerelease_config() {
-  local placeholders=() name out
-  while :; do
-    out=$(env ${placeholders[@]+"${placeholders[@]}"} rystic compose --frozen --no-digest config --format json 2>"$STATE/config.err") &&
-      printf '%s' "$out" && return 0
-    name=$(sed -nE 's/.*required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value.*/\1/p' "$STATE/config.err" | head -n 1)
-    [ -n "$name" ] && [ "${#placeholders[@]}" -lt 32 ] && [[ " ${placeholders[*]-} " != *" $name=rystic-placeholder "* ]] || return 1
-    ! printf '%s' "$name" | grep -qiE '^(RYSTIC|DOCKER|COMPOSE|BUILDKIT|BUILDX)_|_PROXY$' || return 1
-    note "rystic compose config runs with a placeholder for $name, which the Compose files require and rystic compose up sets" >&2
-    placeholders+=("$name=rystic-placeholder")
-  done
-}
-
-# prerelease_images VERSION: loads the image of each simulator prerelease
-# build VERSION lists that the stack runs, tagged as each image rystic compose
-# starts for it, which up then starts by tag; down removes those tags. The
-# config holds the credential, so it reaches jq through a pipe, never a file.
-prerelease_images() {
-  local v=$1 manifest=$STATE/prerelease/manifest.json config places name image file refs ref
-  jq -e '(.simulators // []) | type == "array" and all(type == "object" and (.name | type == "string")
-      and (.image | type == "string") and (.file | type == "string"))' "$manifest" >/dev/null 2>&1 ||
-    die "the manifest of rystic $v lists a simulator it cannot read"
-  config=$(prerelease_config) || {
-    cat "$STATE/config.err"
-    die "rystic compose config failed, so the images of rystic $v's simulators could not be placed (see the lines above)"
-  }
-  # One line per simulator the stack runs: its name, image, file and each image rystic compose starts for it.
-  places=$(printf '%s' "$config" | jq -nr --slurpfile m "$manifest" '[inputs] | if length != 1 then error("not one document") else .[0] end
-    | if (.services | type) != "object" then error("no services") else . end
-    | [.services[] | objects | {image: .image, product: ((.labels // {})
-        | if type == "object" then .["ai.rystic.product"]
-          elif type == "array" then (map(strings | select(startswith("ai.rystic.product=")) | ltrimstr("ai.rystic.product="))[0])
-          else null end)}] as $services
-    | ($m[0].simulators // [])[] as $s
-    | [$services[] | select(.product == $s.name + "-twin" or .product == $s.name) | .image] | unique
-    | if length == 0 then empty elif all(type == "string") then [$s.name, $s.image, $s.file, join(" ")] | @tsv else error("an image is not named") end' 2>/dev/null) ||
-    die "the output of rystic compose config could not be read, so the images of rystic $v's simulators could not be placed"
-  while IFS=$'\t' read -r name image file refs; do
-    [ -n "$name" ] || continue
-    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ && $file =~ ^images/[a-z0-9][a-z0-9-]*\.tar\.gz$ && $image =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] ||
-      die "the manifest of rystic $v lists a simulator it cannot place"
-    [[ $refs =~ ^[A-Za-z0-9._/:@\ -]+$ ]] || die "rystic compose names an image for the $name simulator that docker cannot tag: $(one_line "$refs")"
-    [[ $refs != *rystic-placeholder* ]] || die "rystic compose names an image for the $name simulator from a placeholder: $(one_line "$refs")"
-    for ref in $refs; do
-      [[ $ref != *@* ]] || die "rystic compose pins $ref by digest, so the $name simulator of rystic $v cannot take its place"
-    done
-    # A token per file: one lasts minutes, and an image can take as long.
-    app_token "rystic-version $v"
-    build_get "$APP_TOKEN" "$v" "$file" "$STATE/prerelease/image.tar.gz"
-    build_check "$manifest" "$file" "$STATE/prerelease/image.tar.gz"
-    docker load -i "$STATE/prerelease/image.tar.gz" </dev/null >/dev/null || die "docker could not load the $name simulator's image of rystic $v"
-    rm -f "$STATE/prerelease/image.tar.gz"
-    docker image inspect "$image" </dev/null >/dev/null 2>&1 || die "the $name simulator's image file of rystic $v holds no $image"
-    printf '%s\n' "$image" >>"$STATE/prerelease/tags"
-    for ref in $refs; do
-      docker tag "$image" "$ref" </dev/null || die "docker could not tag $image as $ref"
-      printf '%s\n' "$ref" >>"$STATE/prerelease/tags"
-      note "the $name simulator runs rystic $v's image, as $ref"
-    done
-  done <<<"$places"
-}
-
-# untag_prerelease: removes the tags prerelease_images made, so a runner that
-# stays up never starts a prerelease image for a released one.
-untag_prerelease() {
-  local tag
-  [ -f "$STATE/prerelease/tags" ] && command -v docker >/dev/null || return 0
-  while IFS= read -r tag; do
-    [ -z "$tag" ] || docker rmi "$tag" </dev/null >/dev/null 2>&1 || true
-  done <"$STATE/prerelease/tags"
-  rm -f "$STATE/prerelease/tags"
 }
 
 cmd_login() {
@@ -866,8 +659,7 @@ cmd_up() {
   esac
   file=$(state_get file) project=$(state_get project) timeout=$(input WAIT_TIMEOUT)
   secret=$(credential_secret)
-  # Post, which runs last, needs the key to leave it out of what it sends.
-  [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
+  rm -f "$STATE/vars/exchanged_key"
   # Only one: a simulator built for an API key refuses to start beside a license.
   unset RYSTIC_LICENSE RYSTIC_TOKEN RYSTIC_TOKEN_FILE
   if [ "$(credential_user)" = token ]; then
@@ -912,17 +704,12 @@ cmd_up() {
 # the simulators rystic.yaml pins, which --frozen keeps as committed. The
 # marker dates the start, so report never takes an earlier run's results.
 cmd_up_rystic_compose() {
-  local rc=0 version pin=()
+  local rc=0
   workdir
   export COMPOSE_PROJECT_NAME=$1
-  version=$(input RYSTIC_VERSION)
-  if [[ $version =~ $PRERELEASE ]]; then
-    prerelease_images "$version"
-    pin=(--no-digest)
-  fi
   : >"$STATE/up-started"
   # up only reads the build cache; cache saves it once the results are out.
-  (build_cache_env && export RYSTIC_BUILD_CACHE=read && rystic compose --frozen ${pin[@]+"${pin[@]}"} up -d --build --wait-timeout "$2") || rc=$?
+  (build_cache_env && export RYSTIC_BUILD_CACHE=read && rystic compose --frozen up -d --build --wait-timeout "$2") || rc=$?
   if [ "$rc" != 0 ]; then
     die "rystic compose up exited $rc: its own message is in the lines above, and the services' logs are in the logs artifact. When it names a simulator rystic.yaml lacks that the stack cannot refuse calls to, run rystic compose up on your machine and commit rystic.yaml."
   fi
@@ -1042,191 +829,6 @@ as_user() {
   exec "${sh[@]}"
 }
 
-# cmd_base: on a pull request, fetches the base commit, which a depth-1
-# checkout lacks, so the CLI can diff against it. Best effort: every failure
-# is a notice, and the run goes on.
-cmd_base() {
-  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) return 0 ;; esac
-  local sha root err
-  sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || sha=''
-  if ! [[ $sha =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-    echo "::notice title=rystic-action::the event file names no base commit, so it was not fetched"
-    return 0
-  fi
-  root=$( (workdir && git rev-parse --show-toplevel) 2>/dev/null) || root=${GITHUB_WORKSPACE:-}
-  if [ -z "$root" ]; then
-    echo "::notice title=rystic-action::no git repository was found, so the base commit was not fetched"
-    return 0
-  fi
-  # A checkout that already holds the commit stays whole: --depth=1 would cut its history.
-  if (cd "$root" && GIT_NO_LAZY_FETCH=1 git cat-file -e "$sha^{commit}") 2>/dev/null; then
-    note "the base commit $sha is already here"
-    return 0
-  fi
-  local limit=()
-  if command -v timeout >/dev/null; then limit=(timeout 120); elif command -v gtimeout >/dev/null; then limit=(gtimeout 120); fi
-  if err=$(cd "$root" && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=2' ${limit[@]+"${limit[@]}"} \
-    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 fetch --no-tags --depth=1 origin "$sha" 2>&1); then
-    note "fetched the base commit $sha"
-  else
-    echo "::notice title=rystic-action::the base commit could not be fetched ($(one_line "$err")), so the CLI treats the pull request as changing the app"
-  fi
-  return 0
-}
-
-# The baseline: rystic compose compares a pull request's scenarios with the
-# base commit's, from the results an earlier run kept as the artifact
-# rystic-baseline-<tree>-<dir>, keyed by tree so a squash merge finds its pull
-# request's own results, and by working directory so two apps in one
-# repository never share one. Only the repository's own runs count, never a fork's.
-BASELINE_PREFIX=rystic-baseline-
-
-# baseline_name TREE: the artifact name for TREE and the working directory:
-# <dir> is the first 12 hex of the SHA-256 of its path in the repository,
-# "." for the root, so any path gives a short name upload-artifact accepts.
-baseline_name() {
-  local dir sum
-  dir=$( (workdir && git rev-parse --show-prefix) 2>/dev/null) || return 1
-  dir=${dir%/}
-  dir=${dir:-.}
-  if command -v sha256sum >/dev/null; then sum=$(printf '%s' "$dir" | sha256sum)
-  elif command -v shasum >/dev/null; then sum=$(printf '%s' "$dir" | shasum -a 256)
-  else return 1; fi
-  [[ $sum =~ ^[0-9a-f]{64} ]] || return 1
-  printf '%s%s-%s\n' "$BASELINE_PREFIX" "$1" "${sum:0:12}"
-}
-
-# baseline_missing CAUSE REASON: writes .rystic/baseline.json saying why there
-# is no baseline, with a notice.
-baseline_missing() {
-  echo "::notice title=rystic-action::no baseline for the scenarios: $2"
-  jq -n --arg c "$1" --arg r "$2" '{missing: {cause: $c, reason: $r}}' >"$BASELINE_FILE" ||
-    echo "::notice title=rystic-action::$BASELINE_FILE could not be written"
-}
-
-# api_get URL OUT [SECONDS]: GETs URL with the job's token, given on stdin,
-# following redirects to the download's host, which gets no token; prints the
-# HTTP status, 000 for none.
-api_get() {
-  local code
-  code=$(printf 'header = "Authorization: Bearer %s"\n' "${INPUT_GITHUB_TOKEN:-}" |
-    curl -sS -L --max-time "${3:-20}" --retry 1 --max-filesize 52428800 --config - \
-      -H 'Accept: application/vnd.github+json' -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || true
-  printf '%s' "${code:0:3}" | grep -x '[0-9][0-9][0-9]' || echo 000
-}
-
-# cmd_baseline: on a pull request with rystic compose, finds the base commit's
-# saved results and writes .rystic/baseline.json beside the CLI's results:
-# the baseline, or why there is none. Never fails the run.
-cmd_baseline() {
-  [ "$(state_get mode)" = rystic-compose ] || return 0
-  local dir sha tree name repo_id api status list pick run_id dl=$STATE/baseline-dl
-  dir=$(dirname "$(state_get file)")/.rystic
-  BASELINE_FILE=$dir/baseline.json
-  # A kept workspace's file from an earlier pull request is never this run's.
-  case ${GITHUB_EVENT_NAME:-} in pull_request | pull_request_target) ;; *) rm -f "$BASELINE_FILE" 2>/dev/null || true; return 0 ;; esac
-  if ! { mkdir -p "$dir" && rm -f "$BASELINE_FILE"; }; then
-    echo "::notice title=rystic-action::$dir could not be written, so no baseline was looked up"
-    return 0
-  fi
-  sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null) || sha=''
-  if ! [[ $sha =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] ||
-    ! tree=$( (workdir && GIT_NO_LAZY_FETCH=1 git cat-file -e "$sha^{commit}" && git rev-parse --verify -q "$sha^{tree}") 2>/dev/null) ||
-    ! [[ $tree =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-    baseline_missing not_fetched "The pull request's base commit was not fetched, so its earlier results could not be looked up."
-    return 0
-  fi
-  if ! name=$(baseline_name "$tree"); then
-    baseline_missing no_run "The working directory's place in the repository could not be read, so the base commit's earlier results could not be looked up."
-    return 0
-  fi
-  repo_id=$(jq -r '.repository.id // empty' "$GITHUB_EVENT_PATH" 2>/dev/null) || repo_id=''
-  repo_id=${repo_id:-${GITHUB_REPOSITORY_ID:-}}
-  if ! [[ $repo_id =~ ^[0-9]+$ ]] || [ -z "${GITHUB_REPOSITORY:-}" ]; then
-    baseline_missing no_run "The run does not name its repository, so the base commit's earlier results could not be looked up."
-    return 0
-  fi
-  api=${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY
-  rm -rf "$dl" && mkdir -p "$dl"
-  status=$(api_get "$api/actions/artifacts?name=$name&per_page=100" "$dl/list.json")
-  case $status in
-    401 | 403)
-      baseline_missing no_permission "The workflow cannot read this repository's earlier runs: add actions: read to its permissions."
-      return 0
-      ;;
-    404)
-      baseline_missing no_run "GitHub found no repository $GITHUB_REPOSITORY that the github-token input can see."
-      return 0
-      ;;
-    2??) ;;
-    *)
-      baseline_missing no_run "GitHub did not list the earlier runs' results (HTTP $status)."
-      return 0
-      ;;
-  esac
-  # The newest unexpired artifact of a run in this repository from this repository.
-  if ! list=$(jq -ce --argjson id "$repo_id" '[.artifacts[] | objects
-      | select(.workflow_run.repository_id == $id and .workflow_run.head_repository_id == $id)]
-      | {live: (map(select(.expired == false)) | sort_by(.created_at) | reverse), expired: map(select(.expired != false)) | length}' "$dl/list.json" 2>/dev/null); then
-    baseline_missing no_run "GitHub's list of the earlier runs' results could not be read."
-    return 0
-  fi
-  if ! pick=$(jq -ce '.live[0] // empty' <<<"$list"); then
-    if [ "$(jq -r .expired <<<"$list")" != 0 ]; then
-      baseline_missing expired "The results of the base commit's earlier run have expired."
-    else
-      baseline_missing no_run "No earlier run of this repository kept results for the base commit."
-    fi
-    return 0
-  fi
-  run_id=$(jq -r '.workflow_run.id // empty' <<<"$pick")
-  status=$(api_get "$(jq -r '.archive_download_url // empty' <<<"$pick")" "$dl/artifact.zip" 60)
-  if [[ $status != 2?? ]] || ! unzip -p "$dl/artifact.zip" results.json >"$dl/results.json" 2>/dev/null ||
-    ! jq -e 'type == "object"' "$dl/results.json" >/dev/null 2>&1; then
-    baseline_missing no_run "The base commit's earlier results could not be read."
-    rm -rf "$dl"
-    return 0
-  fi
-  # The run's event and page; a run that cannot be read leaves them null.
-  [[ $run_id =~ ^[0-9]+$ ]] && [[ $(api_get "$api/actions/runs/$run_id" "$dl/run.json") == 2?? ]] &&
-    jq -e 'type == "object"' "$dl/run.json" >/dev/null 2>&1 || echo '{}' >"$dl/run.json"
-  if jq -n --arg tree "$tree" --argjson pick "$pick" --slurpfile run "$dl/run.json" --slurpfile results "$dl/results.json" \
-    '{baseline: {tree: $tree, commit: ($pick.workflow_run.head_sha // $run[0].head_sha),
-      event: $run[0].event, run_url: $run[0].html_url, results: $results[0]}}' >"$BASELINE_FILE"; then
-    note "baseline for the scenarios: the results of $(jq -r '.baseline.run_url // .baseline.commit' "$BASELINE_FILE")"
-  else
-    baseline_missing no_run "The base commit's earlier results could not be read."
-  fi
-  rm -rf "$dl"
-}
-
-# cmd_save: after a push run, or a pull request run from the repository
-# itself, names the artifact that keeps this run's scenario results as the
-# baseline of its tree, and copies them for its upload. A fork's are never kept.
-cmd_save() {
-  local tree name out=$STATE/baseline/results.json
-  rm -rf "$STATE/baseline"
-  case ${GITHUB_EVENT_NAME:-} in
-    push) ;;
-    pull_request)
-      jq -e '(.repository.id | type == "number") and .pull_request.head.repo.id == .repository.id' "${GITHUB_EVENT_PATH:-/dev/null}" >/dev/null 2>&1 || return 0
-      ;;
-    *) return 0 ;;
-  esac
-  jq -e '.scenarios | type == "object"' "$STATE/results.json" >/dev/null 2>&1 || return 0
-  if ! tree=$( (workdir && git rev-parse --verify -q 'HEAD^{tree}') 2>/dev/null) || ! [[ $tree =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-    echo "::notice title=rystic-action::no git commit was found, so this run's results are not kept as a baseline"
-    return 0
-  fi
-  mkdir -p "$STATE/baseline" && cp "$STATE/results.json" "$out" || return 0
-  if ! name=$(baseline_name "$tree"); then
-    echo "::notice title=rystic-action::the working directory's place in the repository could not be read, so this run's results are not kept as a baseline"
-    return 0
-  fi
-  [ -z "${GITHUB_OUTPUT:-}" ] || printf 'name=%s\n' "$name" >>"$GITHUB_OUTPUT"
-  note "keeping this run's scenario results as $name"
-}
-
 cmd_start() {
   if [ -n "$(input START)" ]; then
     mkdir -p "$LOGS"
@@ -1302,10 +904,12 @@ cmd_logs() {
   if rystic_compose_ran; then
     (workdir && export COMPOSE_PROJECT_NAME=$project &&
       { rystic compose ps -a; echo; rystic compose logs --no-color --timestamps; }) >"$LOGS/compose.log" 2>&1 || true
-    # Only a folder this run wrote: a kept workspace may hold an older run's.
-    local sl
-    sl=$(dirname "$file")/.rystic/scenario-logs
-    [ -d "$sl" ] && ! [ "$sl" -ot "$STATE/up-started" ] && { cp -R "$sl" "$LOGS/scenario-logs" || true; }
+    # Only a verify folder this run wrote: a kept workspace may hold an older run's.
+    local vl
+    vl=$(dirname "$file")/.rystic/verify
+    if [ -d "$vl" ] && { ! [ "$vl" -ot "$STATE/up-started" ] || { [ -f "$vl/verdict.json" ] && ! [ "$vl/verdict.json" -ot "$STATE/up-started" ]; }; }; then
+      cp -R "$vl" "$LOGS/verify" || true
+    fi
   fi
   # The simulators' logs, and the gateway's under gateway/.
   if [ -d "$RYSTIC_HOME/run" ]; then
@@ -1333,7 +937,6 @@ cmd_down() {
     (workdir && COMPOSE_PROJECT_NAME=$project rystic compose down -v --remove-orphans --rmi local) ||
       echo "::warning title=rystic-action::rystic compose down failed; the stack's containers may still run on this runner"
   fi
-  untag_prerelease
   if [ "$mode" = stack ] && command -v rystic >/dev/null; then
     if [ -n "$project" ]; then
       rystic down --project "$project" || echo "::warning title=rystic-action::rystic down failed; simulators may still run on this runner"
@@ -1344,8 +947,7 @@ cmd_down() {
     fi
   fi
   if command -v docker >/dev/null && [ -d "$DOCKER_CONFIG" ]; then docker logout "$REGISTRY" >/dev/null 2>&1 || true; fi
-  rm -rf "$DOCKER_CONFIG" "$STATE/vars/build_cache_env"
-  [ "$(input POST_RESULTS)" = true ] || rm -f "$STATE/vars/exchanged_key"
+  rm -rf "$DOCKER_CONFIG" "$STATE/vars/build_cache_env" "$STATE/vars/exchanged_key"
 }
 
 # cmd_report: the outcome (passed, failed or cancelled) and the first step of
@@ -1436,194 +1038,14 @@ names_summary() {
   jq -e '[.data.commands[]? | select(.name == "compose") | .args | strings | contains("| summary [")] | any' >/dev/null 2>&1
 }
 
-# has_scenarios DIR: DIR is there, or its parent is no folder the action can
-# enter, and DIR is not a readable folder holding only entries starting with
-# a dot. rystic compose scenarios then runs each scenario, or says why not.
-has_scenarios() {
-  local e up
-  if ! [ -e "$1" ] && ! [ -L "$1" ]; then
-    up=$(dirname "$1")
-    { [ -e "$up" ] || [ -L "$up" ]; } && ! { [ -d "$up" ] && [ -x "$up" ]; }
-    return
-  fi
-  { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; } || return 0
-  for e in "$1"/*; do
-    if [ -e "$e" ] || [ -L "$e" ]; then return 0; fi
-  done
-  return 1
-}
-
-# test_command: the run input, and with scenarios, rystic compose scenarios
-# after it, taking its exit as the app's tests' when run is set. The
-# scenarios run only when rystic/scenarios/ beside rystic.yaml holds one and
-# run does not call them itself; each case that runs none is a notice.
-test_command() {
-  local run dir ran='only run ran'
-  run=$(input RUN)
-  [ -n "$run" ] || ran='nothing ran'
-  if [ "$(input SCENARIOS)" != true ]; then
-    printf '%s' "$run"
-    return
-  fi
-  dir=$(dirname "$(state_get file)")/rystic/scenarios
-  if [[ $run =~ $SCENARIOS_CALL ]]; then
-    echo "::notice title=rystic-action::run calls rystic compose scenarios itself, so the action runs no scenarios of its own" >&2
-    printf '%s' "$run"
-  elif ! has_scenarios "$dir"; then
-    echo "::notice title=rystic-action::rystic/scenarios/ holds no scenario yet, so $ran. A scenario runs here once its folder is in rystic/scenarios/." >&2
-    printf '%s' "$run"
-  elif [ -z "$run" ]; then
-    printf 'rystic compose scenarios'
-  else
-    # shellcheck disable=SC2016 # expanded by the shell as_user starts
-    printf 'set +e; ( set -e\n%s\n); app=$?; rystic compose scenarios --app-exit "$app"; sc=$?; [ "$app" -eq 0 ] || exit "$app"; exit "$sc"' "$run"
-  fi
-}
-
-# cmd_test: runs test_command, with its status. With post-results its
-# output, stderr too, also goes to $STATE/test.log through tee on a FIFO. Only
-# the command is waited for: a process it leaves running holds the FIFO open,
-# so tee gets 5 seconds to finish, then is left to the runner's cleanup, and
-# the log's length then is all post reads. Without a FIFO it runs as without
-# post-results.
+# cmd_test: runs the run command, exiting with its status.
 cmd_test() {
-  local fifo=$STATE/test.fifo status=0 tee_pid cmd
-  cmd=$(test_command)
-  if [ "$(input POST_RESULTS)" = true ] && ! { rm -rf "$fifo" && mkfifo "$fifo"; } 2>/dev/null; then
-    echo "::warning title=rystic-action::no FIFO could be made in $STATE, so the test's output will not be posted"
-  fi
-  if [ ! -p "$fifo" ]; then
-    as_user "$cmd"
-    return
-  fi
-  tee "$STATE/test.log" <"$fifo" &
-  tee_pid=$!
-  (as_user "$cmd") >"$fifo" 2>&1 || status=$?
-  for _ in 1 2 3 4 5; do
-    kill -0 "$tee_pid" 2>/dev/null || break
-    sleep 1
-  done
-  state_set test_log_bytes "$(wc -c <"$STATE/test.log" 2>/dev/null | tr -d ' ' || echo 0)"
-  rm -f "$fifo"
-  return "$status"
-}
-
-# cmd_post: with post-results, sends the outcome and failing step report
-# wrote, the end of the test's output, the run's length, the CLI's version and
-# commit install saved, and results.json to
-# the Shipyard GitHub App, which posts a check and a pull request comment. It
-# authenticates with the job's GitHub OIDC token, which it masks, so the
-# workflow holds no secret. Every failure is a warning.
-cmd_post() {
-  [ "$(input POST_RESULTS)" = true ] || return 0
-  local results=$STATE/results.json payload=$STATE/post.json answer=$STATE/post-answer.json
-  local tok status started duration=null bytes
-  # The credential in each form check masks, under names post_payload leaves
-  # out; the exchanged key goes from disk once read.
-  local lic=''
-  RYSTIC_ACTION_EXCHANGED_TOKEN=$(state_get exchanged_key)
-  rm -f "$STATE/vars/exchanged_key"
-  RYSTIC_ACTION_TOKEN=$(token)
-  RYSTIC_ACTION_LICENSE_RAW=$(license_raw | tr -d '[:space:]')
-  lic=$(license_json "$(license_raw)") || lic=''
-  RYSTIC_ACTION_LICENSE=$lic
-  RYSTIC_ACTION_LICENSE_FIELDS=$( [ -z "$lic" ] || jq -r '.payload, .signature' <<<"$lic")
-  export RYSTIC_ACTION_EXCHANGED_TOKEN RYSTIC_ACTION_TOKEN RYSTIC_ACTION_LICENSE_RAW RYSTIC_ACTION_LICENSE RYSTIC_ACTION_LICENSE_FIELDS
-  if ! has_oidc; then
-    echo "::warning title=rystic-action::post-results needs permissions: id-token: write in the job, and GitHub gives no token to a pull request from a fork, so the results were not posted"
-    return 0
-  fi
-  if ! jq -e 'type == "object"' "$results" >/dev/null 2>&1; then
-    echo "::warning title=rystic-action::there is no results.json to post"
-    return 0
-  fi
-  # The token goes to curl on stdin, never in its arguments.
-  tok=$(oidc_token "$RESULTS_AUDIENCE") || tok=''
-  if [ -z "$tok" ]; then
-    echo "::warning title=rystic-action::GitHub gave no OIDC token, so the results were not posted"
-    return 0
-  fi
-  echo "::add-mask::$tok"
-  started=$(state_get started)
-  [[ $started =~ ^[0-9]+$ ]] && duration=$(($(date +%s) - started))
-  # The log as the test left it, cut to a window of twice the bytes sent;
-  # cut says the window starts mid-log, where a secret may start cut short.
-  local window=$((2 * POST_LOG_BYTES)) cut=false
-  bytes=$(state_get test_log_bytes)
-  [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
-  if [ "$bytes" -gt "$window" ]; then
-    cut=true
-    { tail -c +$((bytes - window + 1)) "$STATE/test.log" 2>/dev/null | head -c "$window" || true; } >"$STATE/test-tail.log"
-  else
-    { head -c "$bytes" "$STATE/test.log" 2>/dev/null || true; } >"$STATE/test-tail.log"
-  fi
-  post_payload "$results" "$duration" false "$cut" >"$payload"
-  if [ "$(wc -c <"$payload")" -gt "$POST_MAX_BYTES" ]; then
-    post_payload "$results" "$duration" true "$cut" >"$payload"
-  fi
-  status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
-    curl -sS --max-time 60 --retry 3 --config - -H 'Content-Type: application/json' \
-      --data-binary "@$payload" -o "$answer" -w '%{http_code}' "$RESULTS_URL" 2>/dev/null) || status=000
-  rm -f "$payload" "$STATE/test-tail.log"
-  case $status in
-    2??) note "posted the results to Shipyard: $(jq -r '.check_run_url // empty' "$answer" 2>/dev/null)" ;;
-    *) echo "::warning title=rystic-action::Shipyard did not take the results (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
-  esac
-  rm -f "$answer"
-}
-
-# cmd_started: with post-results, tells the Shipyard GitHub App over the job's
-# OIDC token, which it masks, that the run has started, so the App shows the
-# run's Shipyard check in progress until post sends the results. It sends no
-# body. Without a token it says nothing, leaving post to warn; any other
-# failure is a notice, and the check then appears once the results are in.
-cmd_started() {
-  [ "$(input POST_RESULTS)" = true ] || return 0
-  has_oidc && [ -n "$STARTED_URL" ] || return 0
-  local tok status answer=$STATE/started-answer.json
-  tok=$(oidc_token "$RESULTS_AUDIENCE") || tok=''
-  if [ -z "$tok" ]; then
-    echo "::notice title=rystic-action::GitHub gave no OIDC token, so Shipyard shows the run once its results are in"
-    return 0
-  fi
-  echo "::add-mask::$tok"
-  status=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" |
-    curl -sS --max-time 10 --config - --data-binary '' -o "$answer" -w '%{http_code}' "$STARTED_URL" 2>/dev/null) || status=000
-  case $status in
-    2??) note "Shipyard shows the run in progress: $(jq -r '.check_run_url // empty' "$answer" 2>/dev/null)" ;;
-    404) echo "::notice title=rystic-action::Shipyard does not show runs in progress yet, so its check appears once the results are in" ;;
-    *) echo "::notice title=rystic-action::Shipyard did not take the start of the run (HTTP $status): $(jq -r '.error // empty' "$answer" 2>/dev/null | tr -d '\r\n' | head -c 300)" ;;
-  esac
-  rm -f "$answer"
-}
-
-# post_payload RESULTS DURATION DROP CUT: the compact JSON post sends,
-# without results.json when DROP is true. The log loses each value, and each
-# non-blank line of one, as is and trimmed, of 8 or more characters held by
-# an environment variable whose name says it is secret, longest first, since
-# the App's copy is not masked as the job's log is. When CUT, the window's
-# first characters go too, as many as the longest secret and the 3 a split
-# character can add, then it keeps its last POST_LOG_BYTES characters.
-post_payload() {
-  local cli
-  cli=$(jq -ce 'objects' "$STATE/vars/cli" 2>/dev/null) || cli=null
-  jq -cn --slurpfile r "$1" --rawfile log "$STATE/test-tail.log" --argjson duration "$2" --argjson drop "$3" \
-    --argjson cut "$4" --argjson keep "$POST_LOG_BYTES" --argjson cli "$cli" '
-    [env | to_entries[] | select(.key | test("TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|LICENSE|AUTH|COOKIE|SESSION"; "i"))
-      | .value | (., (split("\n")[] | (sub("^\\s+"; "") | sub("\\s+$"; "")) as $t | if $t == "" then empty else ., $t end))
-      | select(length >= 8)]
-      | unique | sort_by(-length) as $secrets
-    | (reduce $secrets[] as $s ($log; split($s) | join("***")))
-    | (if $cut then .[(($secrets[0] // "" | length) + 3):] else . end) as $clean
-    | {outcome: $r[0].outcome, failing_step: $r[0].failing_step, duration_seconds: $duration,
-       log_tail: (if ($clean | length) > $keep then $clean[-$keep:] else $clean end),
-       results: (if $drop then null else $r[0] end)}
-    + (if $cli == null then {} else {cli: $cli} end)'
+  as_user "$(input RUN)"
 }
 
 docker_host
 case ${1:-} in
-  check | runs | started | disk | install | login | up | base | baseline | start | wait | test | logs | down | report | save | post | cache) "cmd_$1" ;;
+  check | runs | disk | install | login | up | start | wait | test | logs | down | report | cache) "cmd_$1" ;;
   __app) as_user "$(input START)" ;;
-  *) die "usage: rystic-action.sh check|runs|started|disk|install|login|up|base|baseline|start|wait|test|logs|down|report|save|post|cache" ;;
+  *) die "usage: rystic-action.sh check|runs|disk|install|login|up|start|wait|test|logs|down|report|cache" ;;
 esac
