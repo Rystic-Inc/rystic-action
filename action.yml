@@ -39,7 +39,7 @@ inputs:
     required: false
     default: '300'
   run:
-    description: The command that runs your tests. Its exit status is the step's. With scenarios true, it may be empty, so that only your scenarios run.
+    description: The command that runs your tests. Its exit status is the step's.
     required: true
   strict:
     description: 'With a stack-file whose services set `intercept: true`, refuse every host no simulator covers. With rystic compose, set `gateway: {strict: true}` in rystic.yaml instead.'
@@ -57,18 +57,6 @@ inputs:
     description: 'On a GitHub-hosted Linux runner, delete what the image preinstalls that the stack does not use (the Android SDK, .NET, Haskell, CodeQL and the hosted tool cache, but for toolchains a setup action, the environment or start and run name) in the background, freeing about 20 to 30 GB. The stack waits for it before it builds only while the runner has under 10 GB free. Self-hosted runners, custom images and container jobs are left as they are.'
     required: false
     default: 'true'
-  scenarios:
-    description: 'With rystic compose, run your scenarios after run: each folder in rystic/scenarios/ beside rystic.yaml, through `rystic compose scenarios`, which takes run''s exit as your tests'' result. No other folder runs, so a scenario kept anywhere else, such as under rystic/verifications/, never does. While rystic/scenarios/ holds no scenario, none runs and run''s exit is the step''s. Leave it false when run calls rystic compose scenarios itself.'
-    required: false
-    default: 'false'
-  github-token:
-    description: 'The token that finds the base commit''s earlier scenario results on a pull request. The default, the job''s own token, needs `permissions: actions: read`.'
-    required: false
-    default: ${{ github.token }}
-  post-results:
-    description: 'Tell the Shipyard GitHub App when the run starts, so its check shows the run in progress, then send it the outcome, the failing step, the end of the test output and the results, which complete the check and post a pull request comment. Needs the App installed and `permissions: id-token: write`.'
-    required: false
-    default: 'false'
 
 outputs:
   outcome:
@@ -85,12 +73,11 @@ outputs:
 # skip output then passes over every later step, so nothing reaches Rystic.
 # check saves the inputs for the later steps, and only login and up use the
 # license or token; with neither, login trades the job's OIDC token for a key.
-# post gets them only to leave them out of the test output it sends.
-# The logs, their upload, the teardown, the report, its upload and the post
-# run once check passed, whatever failed or was cancelled after it. The logs go up before the teardown, in case it hangs; the results,
-# which rystic compose down writes, go up after it as an artifact of their own,
-# and with post-results to the Shipyard GitHub App. The build cache's save
-# comes after all of them, once up passed, unless the run was cancelled.
+# The logs, their upload, the teardown, the report and its upload run once
+# check passed, whatever failed or was cancelled after it. The logs go up
+# before the teardown, in case it hangs; the results, which rystic compose
+# down writes, go up after it as an artifact of their own. The build cache's
+# save comes after all of them, once up passed, unless the run was cancelled.
 runs:
   using: composite
   steps:
@@ -111,17 +98,7 @@ runs:
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_LOGS_NAME: ${{ inputs.logs-name }}
-        INPUT_POST_RESULTS: ${{ inputs.post-results }}
         INPUT_FREE_DISK: ${{ inputs.free-disk }}
-        INPUT_SCENARIOS: ${{ inputs.scenarios }}
-    # With post-results, Shipyard's check shows the run in progress from here;
-    # a failed send is a notice, never a failed test run.
-    - name: Tell Shipyard the run started
-      id: started
-      if: steps.check.outputs.skip != 'true'
-      continue-on-error: true
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" started'
     # A failed clean-up leaves the disk as it is, never a failed test run.
     - name: Free disk space
       id: disk
@@ -167,22 +144,6 @@ runs:
       env:
         INPUT_LICENSE: ${{ inputs.license }}
         INPUT_TOKEN: ${{ inputs.token }}
-    # Best effort: a pull request's base commit, for the CLI's diff; never fails.
-    - name: Fetch the pull request's base commit
-      id: base
-      if: steps.check.outputs.skip != 'true'
-      continue-on-error: true
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" base'
-    # Best effort: the base commit's earlier scenario results, for the CLI to compare with.
-    - name: Find the base commit's earlier results
-      id: baseline
-      if: steps.check.outputs.skip != 'true'
-      continue-on-error: true
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" baseline'
-      env:
-        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
     - name: Start your app
       id: start
       if: steps.check.outputs.skip != 'true'
@@ -232,35 +193,9 @@ runs:
         path: ${{ runner.temp }}/rystic-action/results.json
         if-no-files-found: ignore
         retention-days: 7
-    # Keeps a push's or a same-repository pull request's scenario results as its tree's baseline.
-    - name: Keep the results as the baseline
-      id: save
-      if: always() && steps.check.outcome == 'success' && steps.check.outputs.skip != 'true'
-      continue-on-error: true
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" save'
-    - name: Upload the baseline
-      if: always() && steps.save.outputs.name != ''
-      continue-on-error: true
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: ${{ steps.save.outputs.name }}
-        path: ${{ runner.temp }}/rystic-action/baseline/results.json
-        if-no-files-found: ignore
-        retention-days: 90
-        overwrite: true
-    # A failed post is a warning in the log, never a failed test run.
-    - name: Send the results to Shipyard
-      if: always() && steps.check.outcome == 'success' && inputs.post-results == 'true' && steps.check.outputs.skip != 'true'
-      continue-on-error: true
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/scripts/rystic-action.sh" post'
-      env:
-        INPUT_LICENSE: ${{ inputs.license }}
-        INPUT_TOKEN: ${{ inputs.token }}
-    # Last, so the results and Shipyard's check never wait on it: the token
-    # again, for cache alone, which saves the build cache up only read. A
-    # failed save is a warning, never a failed test run.
+    # Last, so the results never wait on it: the token again, for cache alone,
+    # which saves the build cache up only read. A failed save is a warning,
+    # never a failed test run.
     - name: Save the GitHub build cache credentials again
       if: ${{ !cancelled() && steps.up.outcome == 'success' && runner.environment == 'github-hosted' }}
       continue-on-error: true
